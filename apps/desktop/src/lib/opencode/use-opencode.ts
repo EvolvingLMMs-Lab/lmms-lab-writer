@@ -30,6 +30,7 @@ export type UseOpenCodeOptions = {
 export type UseOpenCodeReturn = {
   connected: boolean;
   connecting: boolean;
+  configLoading: boolean;
   error: string | null;
   maxReconnectFailed: boolean;
   sessions: SessionInfo[];
@@ -59,6 +60,7 @@ export type UseOpenCodeReturn = {
   answerPermission: (requestID: string, decision: "once" | "always" | "reject") => Promise<void>;
   abort: () => Promise<void>;
   resetReconnectState: () => void;
+  reload: () => Promise<void>;
   setSelectedAgent: (agentId: string | null) => void;
   setSelectedModel: (model: SelectedModel | null) => void;
 };
@@ -74,6 +76,7 @@ export function useOpenCode(options: UseOpenCodeOptions = {}): UseOpenCodeReturn
   const clientRef = useRef<OpenCodeClient | null>(null);
   const [connected, setConnected] = useState(false);
   const [connecting, setConnecting] = useState(false);
+  const [configLoading, setConfigLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [maxReconnectFailed, setMaxReconnectFailed] = useState(false);
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
@@ -109,6 +112,10 @@ export function useOpenCode(options: UseOpenCodeOptions = {}): UseOpenCodeReturn
       ]);
       setAgents(agentList);
       setProviders(providerList);
+
+      // A selected session owns its agent/model preferences. Do not overwrite them
+      // when configuration finishes loading after the session.
+      if (currentSessionIdRef.current) return;
 
       let savedAgent: string | null = null;
       let savedModel: SelectedModel | null = null;
@@ -221,9 +228,23 @@ export function useOpenCode(options: UseOpenCodeOptions = {}): UseOpenCodeReturn
   }, [selectSession]);
 
   const initialize = useCallback(async () => {
-    await loadConfig();
-    await loadSessions();
+    setConfigLoading(true);
+    try {
+      await Promise.all([loadConfig(), loadSessions()]);
+    } finally {
+      setConfigLoading(false);
+    }
   }, [loadSessions, loadConfig]);
+
+  const reload = useCallback(async () => {
+    setConnecting(true);
+    setError(null);
+    try {
+      await initialize();
+    } finally {
+      setConnecting(false);
+    }
+  }, [initialize]);
 
   selectSessionRef.current = (sessionId) => {
     if (refreshInFlightRef.current) return;
@@ -526,6 +547,7 @@ export function useOpenCode(options: UseOpenCodeOptions = {}): UseOpenCodeReturn
   return {
     connected,
     connecting,
+    configLoading,
     error,
     maxReconnectFailed,
     sessions,
@@ -549,6 +571,7 @@ export function useOpenCode(options: UseOpenCodeOptions = {}): UseOpenCodeReturn
     answerPermission,
     abort,
     resetReconnectState,
+    reload,
     setSelectedAgent: handleSetSelectedAgent,
     setSelectedModel: handleSetSelectedModel,
   };

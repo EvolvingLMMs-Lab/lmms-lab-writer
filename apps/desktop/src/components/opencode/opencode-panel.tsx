@@ -77,7 +77,6 @@ export const OpenCodePanel = memo(function OpenCodePanel({
   useEffect(() => {
     const sendPending = async () => {
       if (!pendingMessage || pendingMessageSentRef.current || !opencode.connected) return;
-      if (!opencode.selectedModel && opencode.providers.length === 0) return;
       let sessionId = opencode.currentSessionId;
       if (!sessionId) {
         const session = await opencode.createSession();
@@ -120,6 +119,24 @@ export const OpenCodePanel = memo(function OpenCodePanel({
   }, [input, attachedFiles, opencode]);
 
   const isWorking = opencode.status.type === "busy" || opencode.status.type === "retry";
+  const errorBanner = opencode.error ? (
+    <div className="flex items-center justify-between gap-2 border-b border-border bg-red-50 px-3 py-2 text-xs text-red-600">
+      <span className="min-w-0 flex-1 break-words">{opencode.error}</span>
+      <button
+        type="button"
+        onClick={() => void opencode.reload()}
+        className="shrink-0 border border-red-300 px-2 py-1"
+      >
+        Retry
+      </button>
+    </div>
+  ) : null;
+  const configBanner =
+    opencode.configLoading && !opencode.error && opencode.providers.length === 0 ? (
+      <div className="border-b border-border bg-accent-hover px-3 py-2 text-xs text-muted">
+        Loading providers and models…
+      </div>
+    ) : null;
 
   if (!opencode.connected) {
     return (
@@ -150,6 +167,8 @@ export const OpenCodePanel = memo(function OpenCodePanel({
             + New
           </button>
         </div>
+        {configBanner}
+        {errorBanner}
         <div className="flex-1 overflow-y-auto">
           <SessionList
             sessions={opencode.sessions}
@@ -204,6 +223,8 @@ export const OpenCodePanel = memo(function OpenCodePanel({
         </div>
       </div>
 
+      {configBanner}
+      {errorBanner}
       {latestTasks && <CollapsibleTasksBar tasks={latestTasks} />}
       <div className="flex-1 min-h-0 overflow-y-auto px-4 py-4 space-y-3">
         {opencode.currentForms.map((form) => (

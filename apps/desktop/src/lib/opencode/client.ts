@@ -37,6 +37,7 @@ type ChatOptions = {
   files?: { url: string; mime: string; filename?: string }[];
 };
 
+const REQUEST_TIMEOUT_MS = 5000;
 const asError = (error: unknown) => (error instanceof Error ? error : new Error(String(error)));
 const isChatMessage = (message: SessionMessageInfo): message is Message =>
   message.type === "user" || message.type === "assistant";
@@ -167,6 +168,7 @@ export class OpenCodeClient {
         cursor
           ? { cursor }
           : { directory: this.directory, parentID: null, order: "desc", limit: 100 },
+        { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
       );
       sessions.push(...page.data);
       cursor = page.cursor.next ?? undefined;
@@ -176,13 +178,19 @@ export class OpenCodeClient {
   }
 
   async getSession(sessionID: string): Promise<SessionInfo> {
-    const session = await this.client.session.get({ sessionID });
+    const session = await this.client.session.get(
+      { sessionID },
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+    );
     this.store.sessions.set(session.id, session);
     return session;
   }
 
   async createSession(): Promise<SessionInfo> {
-    const session = await this.client.session.create({ location: this.location() });
+    const session = await this.client.session.create(
+      { location: this.location() },
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+    );
     this.store.sessions.set(session.id, session);
     return session;
   }
@@ -228,14 +236,25 @@ export class OpenCodeClient {
   }
 
   async getForms(sessionID: string): Promise<CurrentForm[]> {
-    const forms = await this.client.session.form.list({ sessionID });
+    const forms = await this.client.session.form.list(
+      { sessionID },
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+    );
     return Promise.all(
-      forms.map((form) => this.client.session.form.get({ sessionID, formID: form.id })),
+      forms.map((form) =>
+        this.client.session.form.get(
+          { sessionID, formID: form.id },
+          { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+        ),
+      ),
     );
   }
 
   async getPermissions(sessionID: string): Promise<Permission[]> {
-    return this.client.permission.list({ sessionID });
+    return this.client.permission.list(
+      { sessionID },
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+    );
   }
 
   async getSessionStatus(sessionID: string): Promise<SessionStatus> {
@@ -246,7 +265,10 @@ export class OpenCodeClient {
   }
 
   async getAgents() {
-    const result = await this.client.agent.list({ location: this.location() });
+    const result = await this.client.agent.list(
+      { location: this.location() },
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+    );
     return result.data
       .filter((agent) => !agent.hidden && (agent.mode === "primary" || agent.mode === "all"))
       .map((agent) => ({ id: agent.id, name: agent.name, description: agent.description }));
@@ -254,9 +276,10 @@ export class OpenCodeClient {
 
   async getProviders() {
     const location = this.location();
+    const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     const [modelResult, providerResult] = await Promise.all([
-      this.client.model.list({ location, types: ["chat"] }),
-      this.client.provider.list({ location }),
+      this.client.model.list({ location, types: ["chat"] }, { signal }),
+      this.client.provider.list({ location }, { signal }),
     ]);
     const providers = new Map(
       providerResult.data.map((provider) => [provider.id, provider] as const),
