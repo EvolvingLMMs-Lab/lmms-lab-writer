@@ -58,12 +58,6 @@ export function SessionList({
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0 flex-1">
                   <p className="text-sm truncate">{session.title || "Untitled"}</p>
-                  {session.summary?.files !== undefined && (
-                    <p className="text-xs text-muted mt-0.5">
-                      {session.summary.files} file
-                      {session.summary.files !== 1 ? "s" : ""} modified
-                    </p>
-                  )}
                 </div>
                 <span className="text-xs text-muted flex-shrink-0">{timeStr}</span>
               </div>

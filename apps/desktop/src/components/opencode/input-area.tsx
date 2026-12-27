@@ -4,6 +4,7 @@ import { CaretLeftIcon, CaretRightIcon, XIcon } from "@phosphor-icons/react";
 import Image from "next/image";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import type { Agent, Provider, SelectedModel } from "@/lib/opencode/use-opencode";
 import { ChevronIcon, ImageIcon, SendIcon, StopIcon } from "./icons";
 import type { AttachedFile } from "./types";
 
@@ -59,31 +60,30 @@ function useDropdownPosition(
     };
   }, [open, menuRef, triggerRef, close]);
 
-  // Calculate position before paint, re-runs when open state changes
+  // Keep the menu inside the viewport, including when the window is resized.
   useLayoutEffect(() => {
     if (!open || !triggerRef.current || !menuRef.current) return;
-    const triggerRect = triggerRef.current.getBoundingClientRect();
-    const menuRect = menuRef.current.getBoundingClientRect();
-
-    let x = triggerRect.left;
-    let y = triggerRect.top - menuRect.height - 4; // above trigger
-
-    // Keep within viewport horizontally
-    if (x + menuRect.width > window.innerWidth) {
-      x = window.innerWidth - menuRect.width - 8;
-    }
-    x = Math.max(8, x);
-
-    // If not enough space above, position below
-    if (y < 8) {
-      y = triggerRect.bottom + 4;
-    }
-
-    setPos((prev) => {
-      if (prev.x === x && prev.y === y) return prev;
-      return { x, y };
-    });
-    setPositioned(true);
+    const updatePosition = () => {
+      const triggerRect = triggerRef.current?.getBoundingClientRect();
+      const menuRect = menuRef.current?.getBoundingClientRect();
+      if (!triggerRect || !menuRect) return;
+      const viewportHeight = window.innerHeight;
+      const menuHeight = Math.min(menuRect.height, Math.max(80, viewportHeight - 16));
+      let x = triggerRect.left;
+      let y = triggerRect.top - menuHeight - 4;
+      if (x + menuRect.width > window.innerWidth) {
+        x = window.innerWidth - menuRect.width - 8;
+      }
+      x = Math.max(8, x);
+      if (y < 8) y = triggerRect.bottom + 4;
+      y = Math.min(y, Math.max(8, viewportHeight - menuHeight - 8));
+      y = Math.max(8, y);
+      setPos((prev) => (prev.x === x && prev.y === y ? prev : { x, y }));
+      setPositioned(true);
+    };
+    updatePosition();
+    window.addEventListener("resize", updatePosition);
+    return () => window.removeEventListener("resize", updatePosition);
   }, [open, triggerRef, menuRef]);
 
   return { open, pos, positioned, openMenu, close };
@@ -94,11 +94,15 @@ function CustomSelect({
   options,
   onChange,
   className,
+  ariaLabel,
+  title,
 }: {
   value: string;
   options: SelectOption[];
   onChange: (value: string) => void;
   className?: string;
+  ariaLabel?: string;
+  title?: string;
 }) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -111,6 +115,8 @@ function CustomSelect({
       <button
         ref={triggerRef}
         type="button"
+        aria-label={ariaLabel}
+        title={title}
         onClick={openMenu}
         className={`flex items-center gap-1 text-xs font-medium text-muted hover:text-foreground transition-colors cursor-pointer ${className || ""}`}
       >
@@ -123,7 +129,13 @@ function CustomSelect({
           <div
             ref={menuRef}
             className="fixed z-[9999] min-w-[160px] max-h-[240px] overflow-y-auto border border-border bg-background shadow-lg rounded-lg py-1"
-            style={{ left: pos.x, top: pos.y, visibility: positioned ? "visible" : "hidden" }}
+            style={{
+              left: pos.x,
+              top: pos.y,
+              maxHeight: "min(240px, calc(100vh - 16px))",
+              maxWidth: "calc(100vw - 16px)",
+              visibility: positioned ? "visible" : "hidden",
+            }}
           >
             {options.map((opt) => (
               <button
@@ -219,7 +231,13 @@ function GroupedSelect({
           <div
             ref={menuRef}
             className="fixed z-[9999] min-w-[180px] max-h-[300px] overflow-y-auto border border-border bg-background shadow-lg rounded-lg py-1"
-            style={{ left: pos.x, top: pos.y, visibility: positioned ? "visible" : "hidden" }}
+            style={{
+              left: pos.x,
+              top: pos.y,
+              maxHeight: "min(300px, calc(100vh - 16px))",
+              maxWidth: "calc(100vw - 16px)",
+              visibility: positioned ? "visible" : "hidden",
+            }}
           >
             {currentGroup ? (
               <>
@@ -295,20 +313,12 @@ export function InputArea({
   onSend: () => void;
   onAbort: () => void;
   isWorking: boolean;
-  agents: { id: string; name: string; description?: string }[];
-  providers: {
-    id: string;
-    name: string;
-    models: {
-      id: string;
-      name: string;
-      options?: { max?: boolean; reasoning?: boolean };
-    }[];
-  }[];
+  agents: Agent[];
+  providers: Provider[];
   selectedAgent: string | null;
-  selectedModel: { providerId: string; modelId: string } | null;
+  selectedModel: SelectedModel | null;
   onSelectAgent: (agentId: string | null) => void;
-  onSelectModel: (m: { providerId: string; modelId: string } | null) => void;
+  onSelectModel: (model: SelectedModel | null) => void;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -434,16 +444,18 @@ export function InputArea({
     return agents.find((a) => a.id === selectedAgent)?.name || "Agent";
   }, [selectedAgent, agents]);
 
-  let selectedModelInfo = { name: "Model", provider: "", isMax: false };
+  let selectedModelInfo = { name: "Model", provider: "" };
+  let selectedModelVariants: { id: string }[] = [];
   if (selectedModel) {
     for (const provider of providers) {
-      const model = provider.models?.find((m) => m.id === selectedModel.modelId);
+      if (provider.id !== selectedModel.providerId) continue;
+      const model = provider.models.find((item) => item.id === selectedModel.modelId);
       if (model) {
         selectedModelInfo = {
           name: model.name,
           provider: provider.name,
-          isMax: model.options?.max ?? false,
         };
+        selectedModelVariants = model.variants;
         break;
       }
     }
@@ -515,24 +527,36 @@ export function InputArea({
               .map((provider) => ({
                 label: provider.name,
                 options: (provider.models || [])
-                  .filter((m) => m?.id)
+                  .filter((model) => model?.id)
                   .map((model) => ({
                     value: `${provider.id}:${model.id}`,
                     label: model.name,
                   })),
               }))}
-            onChange={(v) => {
-              const [providerId, modelId] = v.split(":");
-              if (providerId && modelId) {
-                onSelectModel({ providerId, modelId });
-              } else {
-                onSelectModel(null);
-              }
+            onChange={(value) => {
+              const [providerId, modelId] = value.split(":");
+              if (providerId && modelId) onSelectModel({ providerId, modelId });
+              else onSelectModel(null);
             }}
             className="min-w-0 max-w-[200px]"
           />
-          {selectedModelInfo.isMax && (
-            <span className="text-xs text-muted font-medium flex-shrink-0">Max</span>
+          {selectedModel && selectedModelVariants.length > 0 && (
+            <CustomSelect
+              value={selectedModel.variant ?? ""}
+              options={[
+                { value: "", label: "Default" },
+                ...selectedModelVariants.map((variant) => ({
+                  value: variant.id,
+                  label: variant.id,
+                })),
+              ]}
+              onChange={(variant) =>
+                onSelectModel({ ...selectedModel, variant: variant || undefined })
+              }
+              className="min-w-0 max-w-[140px]"
+              ariaLabel="Reasoning effort"
+              title="Reasoning effort"
+            />
           )}
         </div>
 
