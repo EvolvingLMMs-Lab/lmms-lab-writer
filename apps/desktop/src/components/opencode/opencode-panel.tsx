@@ -76,7 +76,13 @@ export const OpenCodePanel = memo(function OpenCodePanel({
 
   useEffect(() => {
     const sendPending = async () => {
-      if (!pendingMessage || pendingMessageSentRef.current || !opencode.connected) return;
+      if (
+        !pendingMessage ||
+        pendingMessageSentRef.current ||
+        !opencode.connected ||
+        opencode.configLoading
+      )
+        return;
       let sessionId = opencode.currentSessionId;
       if (!sessionId) {
         const session = await opencode.createSession();

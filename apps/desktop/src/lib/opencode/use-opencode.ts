@@ -68,6 +68,8 @@ export type UseOpenCodeReturn = {
 const STORAGE_KEY_AGENT = "opencode-selected-agent";
 const STORAGE_KEY_MODEL = "opencode-selected-model";
 const PREFERRED_PROVIDERS = ["anthropic", "openai", "openrouter", "azure", "aws-bedrock", "google"];
+const CONFIG_RETRIES = 3;
+const CONFIG_RETRY_DELAY_MS = 500;
 
 export function useOpenCode(options: UseOpenCodeOptions = {}): UseOpenCodeReturn {
   const { connection, directory, autoConnect = false } = options;
@@ -105,72 +107,105 @@ export function useOpenCode(options: UseOpenCodeOptions = {}): UseOpenCodeReturn
   const loadConfig = useCallback(async () => {
     const client = clientRef.current;
     if (!client) return;
-    try {
-      const [agentList, providerList] = await Promise.all([
-        client.getAgents(),
-        client.getProviders(),
-      ]);
-      setAgents(agentList);
-      setProviders(providerList);
+    let agentList: Agent[] = [];
+    let providerList: Provider[] = [];
+    let lastError: unknown;
 
-      // A selected session owns its agent/model preferences. Do not overwrite them
-      // when configuration finishes loading after the session.
-      if (currentSessionIdRef.current) return;
-
-      let savedAgent: string | null = null;
-      let savedModel: SelectedModel | null = null;
+    for (let attempt = 0; attempt < CONFIG_RETRIES; attempt += 1) {
       try {
-        savedAgent = localStorage.getItem(STORAGE_KEY_AGENT);
-        const rawModel = localStorage.getItem(STORAGE_KEY_MODEL);
-        if (rawModel) savedModel = JSON.parse(rawModel) as SelectedModel;
-      } catch {
-        // Ignore invalid or unavailable storage.
-      }
+        [agentList, providerList] = await Promise.all([
+          client.getAgents(),
+          client.getProviders(),
+        ]);
 
-      if (!selectedAgentRef.current) {
-        const agent =
-          savedAgent && agentList.some((item) => item.id === savedAgent)
-            ? savedAgent
-            : agentList[0]?.id;
-        setSelectedAgent(agent ?? null);
-      }
-      if (!selectedModelRef.current) {
-        const validSaved =
-          savedModel &&
-          providerList.some((provider) =>
-            provider.models.some(
-              (model) => model.id === savedModel?.modelId && provider.id === savedModel?.providerId,
-            ),
+        // OpenCode can report an empty configuration briefly while it is
+        // starting for the first time. Do not render empty selectors yet.
+        if (
+          (agentList.length === 0 || providerList.length === 0) &&
+          attempt + 1 < CONFIG_RETRIES
+        ) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, CONFIG_RETRY_DELAY_MS * (attempt + 1)),
           );
-        if (validSaved) {
-          setSelectedModel(savedModel);
-        } else {
-          let chosen: { provider: Provider; model: Model } | undefined;
-          for (const preferred of PREFERRED_PROVIDERS) {
-            const provider = providerList.find((item) => item.id.toLowerCase().includes(preferred));
-            const model = provider?.models[0];
-            if (provider && model) {
-              chosen = { provider, model };
-              break;
-            }
-          }
-          if (!chosen) {
-            const provider = providerList.find((item) => item.models.length > 0);
-            const model = provider?.models[0];
-            if (provider && model) chosen = { provider, model };
-          }
-          if (chosen) {
-            setSelectedModel({
-              providerId: chosen.provider.id,
-              modelId: chosen.model.id,
-              variant: chosen.model.variant,
-            });
-          }
+          continue;
+        }
+        break;
+      } catch (cause) {
+        lastError = cause;
+        if (attempt + 1 < CONFIG_RETRIES) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, CONFIG_RETRY_DELAY_MS * (attempt + 1)),
+          );
         }
       }
-    } catch (cause) {
-      if (!isAbortError(cause))
-        setError(cause instanceof Error ? cause.message : "Failed to load OpenCode configuration");
+    }
+
+    if (lastError && agentList.length === 0 && providerList.length === 0) {
+      if (!isAbortError(lastError)) {
+        setError(
+          lastError instanceof Error ? lastError.message : "Failed to load OpenCode configuration",
+        );
+      }
+      return;
+    }
+
+    setAgents(agentList);
+    setProviders(providerList);
+
+    // A selected session owns its agent/model preferences. Do not overwrite them
+    // when configuration finishes loading after the session.
+    if (currentSessionIdRef.current) return;
+
+    let savedAgent: string | null = null;
+    let savedModel: SelectedModel | null = null;
+    try {
+      savedAgent = localStorage.getItem(STORAGE_KEY_AGENT);
+      const rawModel = localStorage.getItem(STORAGE_KEY_MODEL);
+      if (rawModel) savedModel = JSON.parse(rawModel) as SelectedModel;
+    } catch {
+      // Ignore invalid or unavailable storage.
+    }
+
+    if (!selectedAgentRef.current) {
+      const agent =
+        savedAgent && agentList.some((item) => item.id === savedAgent)
+          ? savedAgent
+          : agentList[0]?.id;
+      setSelectedAgent(agent ?? null);
+    }
+    if (!selectedModelRef.current) {
+      const validSaved =
+        savedModel &&
+        providerList.some((provider) =>
+          provider.models.some(
+            (model) => model.id === savedModel?.modelId && provider.id === savedModel?.providerId,
+          ),
+        );
+      if (validSaved) {
+        setSelectedModel(savedModel);
+      } else {
+        let chosen: { provider: Provider; model: Model } | undefined;
+        for (const preferred of PREFERRED_PROVIDERS) {
+          const provider = providerList.find((item) => item.id.toLowerCase().includes(preferred));
+          const model = provider?.models[0];
+          if (provider && model) {
+            chosen = { provider, model };
+            break;
+          }
+        }
+        if (!chosen) {
+          const provider = providerList.find((item) => item.models.length > 0);
+          const model = provider?.models[0];
+          if (provider && model) chosen = { provider, model };
+        }
+        if (chosen) {
+          setSelectedModel({
+            providerId: chosen.provider.id,
+            modelId: chosen.model.id,
+            variant: chosen.model.variant,
+          });
+        }
+      }
     }
   }, []);
 
@@ -230,7 +265,10 @@ export function useOpenCode(options: UseOpenCodeOptions = {}): UseOpenCodeReturn
   const initialize = useCallback(async () => {
     setConfigLoading(true);
     try {
-      await Promise.all([loadConfig(), loadSessions()]);
+      // Load sessions first so a session's saved agent/model preferences are
+      // available before configuration defaults are applied.
+      await loadSessions();
+      await loadConfig();
     } finally {
       setConfigLoading(false);
     }
