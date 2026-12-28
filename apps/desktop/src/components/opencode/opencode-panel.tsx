@@ -233,21 +233,6 @@ export const OpenCodePanel = memo(function OpenCodePanel({
       {errorBanner}
       {latestTasks && <CollapsibleTasksBar tasks={latestTasks} />}
       <div className="flex-1 min-h-0 overflow-y-auto px-4 py-4 space-y-3">
-        {opencode.currentForms.map((form) => (
-          <FormDisplay
-            key={form.id}
-            form={form}
-            onReply={opencode.answerForm}
-            onCancel={opencode.cancelForm}
-          />
-        ))}
-        {opencode.permissions.map((permission) => (
-          <PermissionDisplay
-            key={permission.id}
-            permission={permission}
-            onAnswer={opencode.answerPermission}
-          />
-        ))}
         {opencode.messages.length === 0 ? (
           <EmptyState />
         ) : (
@@ -255,22 +240,43 @@ export const OpenCodePanel = memo(function OpenCodePanel({
         )}
         <div ref={messagesEndRef} />
       </div>
-      <div className="border-t border-border bg-background p-3">
-        <InputArea
-          input={input}
-          setInput={setInput}
-          attachedFiles={attachedFiles}
-          setAttachedFiles={setAttachedFiles}
-          onSend={handleSend}
-          onAbort={opencode.abort}
-          isWorking={isWorking}
-          agents={opencode.agents}
-          providers={opencode.providers}
-          selectedAgent={opencode.selectedAgent}
-          selectedModel={opencode.selectedModel}
-          onSelectAgent={opencode.setSelectedAgent}
-          onSelectModel={opencode.setSelectedModel}
-        />
+      <div className="shrink-0 border-t border-border bg-background">
+        {(opencode.currentForms.length > 0 || opencode.permissions.length > 0) && (
+          <div className="max-h-[40vh] overflow-y-auto px-4 py-3 space-y-3">
+            {opencode.currentForms.map((form) => (
+              <FormDisplay
+                key={form.id}
+                form={form}
+                onReply={opencode.answerForm}
+                onCancel={opencode.cancelForm}
+              />
+            ))}
+            {opencode.permissions.map((permission) => (
+              <PermissionDisplay
+                key={permission.id}
+                permission={permission}
+                onAnswer={opencode.answerPermission}
+              />
+            ))}
+          </div>
+        )}
+        <div className="p-3">
+          <InputArea
+            input={input}
+            setInput={setInput}
+            attachedFiles={attachedFiles}
+            setAttachedFiles={setAttachedFiles}
+            onSend={handleSend}
+            onAbort={opencode.abort}
+            isWorking={isWorking}
+            agents={opencode.agents}
+            providers={opencode.providers}
+            selectedAgent={opencode.selectedAgent}
+            selectedModel={opencode.selectedModel}
+            onSelectAgent={opencode.setSelectedAgent}
+            onSelectModel={opencode.setSelectedModel}
+          />
+        </div>
       </div>
     </div>
   );
