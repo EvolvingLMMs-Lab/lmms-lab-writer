@@ -58,7 +58,12 @@ function FieldInput({
                 )
               }
             />
-            <span>{option.label}</span>
+            <span>
+              <span className="block">{option.label}</span>
+              {option.description && (
+                <span className="block text-[10px] text-muted">{option.description}</span>
+              )}
+            </span>
           </label>
         ))}
       </div>
@@ -75,14 +80,17 @@ function FieldInput({
             onClick={() => onChange(option.value)}
             className={`block w-full text-left border p-2 text-xs ${value === option.value ? "border-accent" : "border-border"}`}
           >
-            {option.label}
+            <span className="block">{option.label}</span>
+            {option.description && (
+              <span className="block text-[10px] text-muted">{option.description}</span>
+            )}
           </button>
         ))}
         <input
           aria-label={field.title || field.key}
           type="text"
           value={textValue(value)}
-          placeholder={field.placeholder}
+          placeholder={field.placeholder ?? (field.custom ? "Type your own answer" : undefined)}
           onChange={(event) => onChange(event.target.value)}
           className="w-full border border-border bg-transparent p-2 text-xs"
         />
@@ -112,12 +120,15 @@ function FieldInput({
 export function FormDisplay({
   form,
   onReply,
+  onCancel,
 }: {
   form: CurrentForm;
   onReply: (formID: string, answer: Answer) => Promise<void>;
+  onCancel: (formID: string) => Promise<void>;
 }) {
   const [answers, setAnswers] = useState<Answer>({});
   const [submitting, setSubmitting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   if (form.state.status !== "pending") return null;
   const visibleFields = form.fields.filter((field) => field.type === "external" || !field.hidden);
   const hasAnswer = (field: Field) => {
@@ -149,21 +160,38 @@ export function FormDisplay({
           />
         </div>
       ))}
-      <button
-        type="button"
-        disabled={!canSubmit || submitting}
-        onClick={async () => {
-          setSubmitting(true);
-          try {
-            await onReply(form.id, answers);
-          } finally {
-            setSubmitting(false);
-          }
-        }}
-        className="px-3 py-1.5 bg-foreground text-background text-xs disabled:opacity-50"
-      >
-        {submitting ? "Submitting…" : "Submit"}
-      </button>
+      <div className="flex gap-2">
+        <button
+          type="button"
+          disabled={!canSubmit || submitting || cancelling}
+          onClick={async () => {
+            setSubmitting(true);
+            try {
+              await onReply(form.id, answers);
+            } finally {
+              setSubmitting(false);
+            }
+          }}
+          className="px-3 py-1.5 bg-foreground text-background text-xs disabled:opacity-50"
+        >
+          {submitting ? "Submitting…" : "Submit"}
+        </button>
+        <button
+          type="button"
+          disabled={submitting || cancelling}
+          onClick={async () => {
+            setCancelling(true);
+            try {
+              await onCancel(form.id);
+            } finally {
+              setCancelling(false);
+            }
+          }}
+          className="px-3 py-1.5 border border-border text-xs disabled:opacity-50"
+        >
+          {cancelling ? "Dismissing…" : "Dismiss"}
+        </button>
+      </div>
     </div>
   );
 }

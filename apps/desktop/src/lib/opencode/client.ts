@@ -342,7 +342,17 @@ export class OpenCodeClient {
     formID: string,
     answer: Record<string, string | number | boolean | string[]>,
   ): Promise<void> {
-    await this.client.session.form.reply({ sessionID, formID, answer });
+    await this.client.session.form.reply(
+      { sessionID, formID, answer },
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+    );
+  }
+
+  async cancelForm(sessionID: string, formID: string): Promise<void> {
+    await this.client.session.form.cancel(
+      { sessionID, formID },
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+    );
   }
 
   async answerPermission(
@@ -350,7 +360,10 @@ export class OpenCodeClient {
     requestID: string,
     decision: "once" | "always" | "reject",
   ): Promise<void> {
-    await this.client.permission.reply({ sessionID, requestID, decision });
+    await this.client.permission.reply(
+      { sessionID, requestID, decision },
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+    );
   }
 }
 

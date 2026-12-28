@@ -234,7 +234,12 @@ export const OpenCodePanel = memo(function OpenCodePanel({
       {latestTasks && <CollapsibleTasksBar tasks={latestTasks} />}
       <div className="flex-1 min-h-0 overflow-y-auto px-4 py-4 space-y-3">
         {opencode.currentForms.map((form) => (
-          <FormDisplay key={form.id} form={form} onReply={opencode.answerForm} />
+          <FormDisplay
+            key={form.id}
+            form={form}
+            onReply={opencode.answerForm}
+            onCancel={opencode.cancelForm}
+          />
         ))}
         {opencode.permissions.map((permission) => (
           <PermissionDisplay

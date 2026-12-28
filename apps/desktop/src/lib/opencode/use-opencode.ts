@@ -57,6 +57,7 @@ export type UseOpenCodeReturn = {
     formID: string,
     answer: Record<string, string | number | boolean | string[]>,
   ) => Promise<void>;
+  cancelForm: (formID: string) => Promise<void>;
   answerPermission: (requestID: string, decision: "once" | "always" | "reject") => Promise<void>;
   abort: () => Promise<void>;
   resetReconnectState: () => void;
@@ -99,6 +100,7 @@ export function useOpenCode(options: UseOpenCodeOptions = {}): UseOpenCodeReturn
   selectedModelRef.current = selectedModel;
   const refreshTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refreshInFlightRef = useRef(false);
+  const refreshPendingRef = useRef<string | null>(null);
   const sessionRequestRef = useRef(0);
   const selectSessionRef = useRef<(sessionId: string) => void>(() => {});
   const loadSessionsRef = useRef<() => void>(() => {});
@@ -229,7 +231,11 @@ export function useOpenCode(options: UseOpenCodeOptions = {}): UseOpenCodeReturn
       ]);
       if (requestID !== sessionRequestRef.current || currentSessionIdRef.current !== sessionId)
         return;
-      setCurrentForms(forms.filter((form) => form.state.status === "pending"));
+      setCurrentForms(
+        forms.filter(
+          (form) => form.state.status === "pending" && form.metadata?.kind === "question",
+        ),
+      );
       setPermissions(nextPermissions);
       setStatus(nextStatus);
       if (session.agent) setSelectedAgent(session.agent);
@@ -285,10 +291,16 @@ export function useOpenCode(options: UseOpenCodeOptions = {}): UseOpenCodeReturn
   }, [initialize]);
 
   selectSessionRef.current = (sessionId) => {
-    if (refreshInFlightRef.current) return;
+    if (refreshInFlightRef.current) {
+      refreshPendingRef.current = sessionId;
+      return;
+    }
     refreshInFlightRef.current = true;
     void selectSession(sessionId).finally(() => {
       refreshInFlightRef.current = false;
+      const pendingSessionId = refreshPendingRef.current;
+      refreshPendingRef.current = null;
+      if (pendingSessionId) selectSessionRef.current(pendingSessionId);
     });
   };
   loadSessionsRef.current = () => {
@@ -350,9 +362,11 @@ export function useOpenCode(options: UseOpenCodeOptions = {}): UseOpenCodeReturn
       onEvent: (event) => {
         const data: unknown = event.data;
         const sessionID =
-          typeof data === "object" && data !== null && "sessionID" in data
-            ? String((data as { sessionID: unknown }).sessionID)
-            : undefined;
+          event.type === "form.created"
+            ? event.data.form.sessionID
+            : typeof data === "object" && data !== null && "sessionID" in data
+              ? String((data as { sessionID: unknown }).sessionID)
+              : undefined;
         if (
           event.type === "session.execution.started" &&
           sessionID === currentSessionIdRef.current
@@ -537,6 +551,22 @@ export function useOpenCode(options: UseOpenCodeOptions = {}): UseOpenCodeReturn
     [connected],
   );
 
+  const cancelForm = useCallback(
+    async (formID: string) => {
+      const client = clientRef.current;
+      const sessionId = currentSessionIdRef.current;
+      if (!client || !connected || !sessionId) return;
+      try {
+        await client.cancelForm(sessionId, formID);
+        setCurrentForms((current) => current.filter((form) => form.id !== formID));
+      } catch (cause) {
+        if (!isAbortError(cause))
+          setError(cause instanceof Error ? cause.message : "Failed to dismiss question");
+      }
+    },
+    [connected],
+  );
+
   const answerPermission = useCallback(
     async (requestID: string, decision: "once" | "always" | "reject") => {
       const client = clientRef.current;
@@ -606,6 +636,7 @@ export function useOpenCode(options: UseOpenCodeOptions = {}): UseOpenCodeReturn
     deleteSession,
     sendMessage,
     answerForm,
+    cancelForm,
     answerPermission,
     abort,
     resetReconnectState,

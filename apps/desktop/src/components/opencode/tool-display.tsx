@@ -50,6 +50,9 @@ export function ToolDisplay({
   const input =
     typeof part.state.input === "object" && part.state.input !== null ? part.state.input : {};
   const info = getToolInfo(part.name, input);
+  if (["question", "askuserquestion"].includes(part.name.toLowerCase())) {
+    info.subtitle = part.state.status === "completed" ? "Question answered" : "Waiting for your answer";
+  }
   const isRunning = part.state.status === "running" || part.state.status === "streaming";
   const error = errorText(part);
   const output = outputText(part);
