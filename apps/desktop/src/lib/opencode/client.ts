@@ -1,15 +1,24 @@
-import type { Event, Message, Part, SessionInfo, SessionStatus } from "./types";
+import type {
+  OpenCodeEvent,
+  OpenCodeClient as SdkClient,
+  SessionInboxUser,
+  SessionInfo,
+  SessionMessageInfo,
+  SessionStatus,
+} from "@opencode/client";
+import { OpenCode } from "@opencode/client";
+import type { CurrentForm, Message, Permission } from "./types";
 
 export function isAbortError(error: unknown): boolean {
-  if (error instanceof DOMException && error.name === "AbortError") return true;
-  if (error instanceof Error && error.name === "AbortError") return true;
-  return false;
+  return error instanceof Error && error.name === "AbortError";
 }
 
 export type OpenCodeClientOptions = {
   baseUrl: string;
+  authorization?: string;
+  fetch?: typeof globalThis.fetch;
   directory?: string;
-  onEvent?: (event: Event) => void;
+  onEvent?: (event: OpenCodeEvent) => void;
   onError?: (error: Error) => void;
   onConnect?: () => void;
   onDisconnect?: () => void;
@@ -19,577 +28,342 @@ export type OpenCodeStore = {
   connected: boolean;
   sessions: Map<string, SessionInfo>;
   messages: Map<string, Message[]>;
-  parts: Map<string, Part[]>;
   status: Map<string, SessionStatus>;
 };
 
+type ChatOptions = {
+  agent?: string;
+  model?: { providerID: string; modelID: string; variant?: string };
+  files?: { url: string; mime: string; filename?: string }[];
+};
+
+const REQUEST_TIMEOUT_MS = 5000;
+const asError = (error: unknown) => (error instanceof Error ? error : new Error(String(error)));
+const isChatMessage = (message: SessionMessageInfo): message is Message =>
+  message.type === "user" || message.type === "assistant";
+
+const inboxUserToMessage = (item: SessionInboxUser): Message => ({
+  id: item.id,
+  time: item.time,
+  type: "user",
+  text: item.payload.text,
+  files: item.payload.files,
+  metadata: item.payload.metadata,
+});
+
 export class OpenCodeClient {
-  private baseUrl: string;
+  private client: SdkClient;
   private directory?: string;
-  private eventSource: EventSource | null = null;
   private options: OpenCodeClientOptions;
-  private reconnectTimeout: NodeJS.Timeout | null = null;
-  private reconnectAttempts = 0;
-  private maxReconnectAttempts = 10;
-  private reconnectDelay = 1000;
   private abortController: AbortController | null = null;
+  private reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
+  private manuallyDisconnected = false;
 
   public store: OpenCodeStore = {
     connected: false,
     sessions: new Map(),
     messages: new Map(),
-    parts: new Map(),
     status: new Map(),
   };
 
   constructor(options: OpenCodeClientOptions) {
-    this.baseUrl = options.baseUrl.replace(/\/$/, "");
-    this.directory = options.directory;
     this.options = options;
-    this.abortController = new AbortController();
-  }
-
-  /**
-   * Safely parse JSON response, with content-type validation
-   * Returns null if the response is not valid JSON
-   */
-  private async safeParseJson<T>(response: Response, context: string): Promise<T | null> {
-    const contentType = response.headers.get("content-type");
-    if (!contentType?.includes("application/json")) {
-      // Try to get a preview of the response for debugging
-      const text = await response.text();
-      const preview = text.slice(0, 100);
-      console.error(
-        `[OpenCode] ${context}: Expected JSON but got ${contentType || "unknown content-type"}. Preview: ${preview}`,
-      );
-      return null;
-    }
-    try {
-      return await response.json();
-    } catch (err) {
-      console.error(`[OpenCode] ${context}: Failed to parse JSON:`, err);
-      return null;
-    }
-  }
-
-  /**
-   * Wait for the API to be ready by checking if /session returns JSON
-   * Retries with exponential backoff
-   */
-  async waitForApiReady(maxRetries = 5, initialDelay = 500): Promise<boolean> {
-    for (let i = 0; i < maxRetries; i++) {
-      try {
-        const response = await fetch(`${this.baseUrl}/session${this.getQueryParams()}`, {
-          headers: this.getHeaders(),
-          signal: AbortSignal.timeout(2000),
-        });
-        const contentType = response.headers.get("content-type");
-        if (contentType?.includes("application/json")) {
-          return true;
-        }
-      } catch {
-        /* ignore */
-      }
-      // Exponential backoff
-      const delay = initialDelay * 2 ** i;
-      await new Promise((resolve) => setTimeout(resolve, delay));
-    }
-    console.error("[OpenCode] API did not become ready after retries");
-    return false;
-  }
-
-  private getHeaders(): Record<string, string> {
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-    };
-    if (this.directory) {
-      headers["x-opencode-directory"] = encodeURIComponent(this.directory);
-    }
-    return headers;
-  }
-
-  private getQueryParams(): string {
-    if (!this.directory) return "";
-    return `?directory=${encodeURIComponent(this.directory)}`;
-  }
-
-  private getSignal(): AbortSignal | undefined {
-    return this.abortController?.signal;
+    this.directory = options.directory;
+    this.client = OpenCode.make({
+      baseUrl: options.baseUrl.replace(/\/$/, ""),
+      fetch: options.fetch,
+      headers: options.authorization ? { authorization: options.authorization } : undefined,
+    });
   }
 
   connect(): void {
-    if (!this.abortController || this.abortController.signal.aborted) {
-      this.abortController = new AbortController();
-    }
-
-    if (this.eventSource) {
-      this.eventSource.close();
-    }
-
-    const url = `${this.baseUrl}/event${this.getQueryParams()}`;
-
-    try {
-      new URL(url);
-    } catch {
-      this.options.onError?.(new Error(`Invalid URL: ${url}`));
-      return;
-    }
-
-    try {
-      this.eventSource = new EventSource(url);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Failed to create EventSource";
-      this.options.onError?.(new Error(`Connection failed: ${message}. URL: ${url}`));
-      return;
-    }
-
-    this.eventSource.onopen = () => {
-      this.store.connected = true;
-      this.reconnectAttempts = 0;
-      this.options.onConnect?.();
-    };
-
-    this.eventSource.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data) as Event;
-        this.handleEvent(data);
-        this.options.onEvent?.(data);
-      } catch (error) {
-        console.error("[OpenCode Client] Failed to parse event:", error, event.data);
-      }
-    };
-
-    this.eventSource.onerror = () => {
-      this.store.connected = false;
-      this.options.onDisconnect?.();
-      this.scheduleReconnect();
-    };
-  }
-
-  private scheduleReconnect(): void {
-    if (this.reconnectTimeout) {
-      clearTimeout(this.reconnectTimeout);
-    }
-
-    if (this.reconnectAttempts >= this.maxReconnectAttempts) {
-      this.options.onError?.(new Error("Max reconnection attempts reached"));
-      return;
-    }
-
-    const delay = this.reconnectDelay * 2 ** this.reconnectAttempts;
-    this.reconnectAttempts++;
-
-    this.reconnectTimeout = setTimeout(() => {
-      this.connect();
-    }, delay);
+    if (this.abortController && !this.abortController.signal.aborted) return;
+    this.manuallyDisconnected = false;
+    const controller = new AbortController();
+    this.abortController = controller;
+    void this.run(controller.signal);
   }
 
   disconnect(): void {
-    // Abort all pending fetch requests
-    if (this.abortController) {
-      this.abortController.abort(new DOMException("OpenCode client disconnected", "AbortError"));
-      this.abortController = null;
-    }
-
-    if (this.reconnectTimeout) {
-      clearTimeout(this.reconnectTimeout);
-      this.reconnectTimeout = null;
-    }
-
-    if (this.eventSource) {
-      this.eventSource.close();
-      this.eventSource = null;
-    }
-
+    this.manuallyDisconnected = true;
+    this.abortController?.abort();
+    this.abortController = null;
+    if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
+    this.reconnectTimeout = null;
     this.store.connected = false;
   }
 
-  private handleEvent(event: Event): void {
-    switch (event.type) {
-      case "server.connected":
-        this.store.connected = true;
-        break;
-
-      case "session.updated":
-        this.store.sessions.set(event.properties.info.id, event.properties.info);
-        break;
-
-      case "session.deleted":
-        this.store.sessions.delete(event.properties.info.id);
-        this.store.messages.delete(event.properties.info.id);
-        this.store.status.delete(event.properties.info.id);
-        break;
-
-      case "session.status":
-        this.store.status.set(event.properties.sessionID, event.properties.status);
-        break;
-
-      case "session.error":
-        {
-          const sessionID = (event.properties as { sessionID?: string }).sessionID;
-          const error = (event.properties as { error?: unknown }).error;
-          // Some OpenCode builds emit empty session.error events; suppress noisy console errors.
-          if (sessionID || error) {
-            console.warn("[OpenCode Client] Session error:", {
-              sessionID,
-              error,
-            });
-          }
-        }
-        break;
-
-      case "message.updated": {
-        const msg = event.properties.info;
-        if (!msg?.id || !msg?.sessionID) break;
-        const messages = this.store.messages.get(msg.sessionID) || [];
-        const existingIndex = messages.findIndex((m) => m?.id === msg.id);
-        if (existingIndex >= 0) {
-          messages[existingIndex] = msg;
-        } else {
-          messages.push(msg);
-          messages.sort((a, b) => (a?.id || "").localeCompare(b?.id || ""));
-        }
-        this.store.messages.set(msg.sessionID, messages);
-        break;
+  private async run(signal: AbortSignal): Promise<void> {
+    try {
+      const ready = await this.waitForApiReady(5, 500);
+      if (!ready || signal.aborted) throw new Error("OpenCode API did not become ready");
+      this.store.connected = true;
+      this.reconnectAttempts = 0;
+      this.options.onConnect?.();
+      for await (const event of this.client.event.subscribe({ signal })) {
+        if (signal.aborted) break;
+        this.handleEvent(event);
+        this.options.onEvent?.(event);
       }
-
-      case "message.removed": {
-        const messages = this.store.messages.get(event.properties.sessionID) || [];
-        const filtered = messages.filter((m) => m.id !== event.properties.messageID);
-        this.store.messages.set(event.properties.sessionID, filtered);
-        break;
-      }
-
-      case "message.part.updated": {
-        const part = event.properties.part;
-        const key = `${part.sessionID}:${part.messageID}`;
-        const parts = this.store.parts.get(key) || [];
-        const existingIndex = parts.findIndex((p) => p.id === part.id);
-        if (existingIndex >= 0) {
-          parts[existingIndex] = part;
-        } else {
-          parts.push(part);
-        }
-        this.store.parts.set(key, parts);
-        break;
-      }
-
-      case "message.part.removed": {
-        const key = `${event.properties.sessionID}:${event.properties.messageID}`;
-        const parts = this.store.parts.get(key) || [];
-        const filtered = parts.filter((p) => p.id !== event.properties.partID);
-        this.store.parts.set(key, filtered);
-        break;
-      }
+      if (!signal.aborted) throw new Error("OpenCode event stream ended");
+    } catch (error) {
+      if (signal.aborted || isAbortError(error)) return;
+      this.store.connected = false;
+      this.options.onDisconnect?.();
+      this.options.onError?.(asError(error));
+      this.scheduleReconnect();
+    } finally {
+      if (this.abortController?.signal === signal) this.abortController = null;
     }
   }
 
-  // REST API Methods
+  private scheduleReconnect(): void {
+    if (this.manuallyDisconnected) return;
+    if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
+    if (this.reconnectAttempts >= 10) {
+      this.options.onError?.(new Error("Max reconnection attempts reached"));
+      return;
+    }
+    const delay = Math.min(1000 * 2 ** this.reconnectAttempts, 10000);
+    this.reconnectAttempts += 1;
+    this.reconnectTimeout = setTimeout(() => this.connect(), delay);
+  }
+
+  private handleEvent(event: OpenCodeEvent): void {
+    if (event.type === "session.status") {
+      this.store.status.set(event.data.sessionID, event.data.status);
+    }
+    if (event.type === "session.deleted") {
+      this.store.sessions.delete(event.data.sessionID);
+      this.store.messages.delete(event.data.sessionID);
+      this.store.status.delete(event.data.sessionID);
+    }
+  }
+
+  async waitForApiReady(maxRetries = 5, initialDelay = 500): Promise<boolean> {
+    for (let attempt = 0; attempt < maxRetries; attempt += 1) {
+      try {
+        await this.client.server.info({ signal: AbortSignal.timeout(2000) });
+        return true;
+      } catch {
+        // The server may still be starting.
+      }
+      if (attempt + 1 < maxRetries) {
+        await new Promise((resolve) => setTimeout(resolve, initialDelay * 2 ** attempt));
+      }
+    }
+    return false;
+  }
+
+  private location() {
+    return this.directory ? { directory: this.directory } : undefined;
+  }
 
   async listSessions(): Promise<SessionInfo[]> {
-    try {
-      const response = await fetch(`${this.baseUrl}/session${this.getQueryParams()}`, {
-        headers: this.getHeaders(),
-        signal: this.getSignal(),
-      });
-      if (!response.ok) {
-        console.error(`Failed to list sessions: ${response.statusText}`);
-        return [];
-      }
-      const data = await this.safeParseJson<SessionInfo[]>(response, "listSessions");
-      return Array.isArray(data) ? data : [];
-    } catch (error) {
-      if (isAbortError(error)) return [];
-      console.error("Failed to list sessions:", error);
-      return [];
-    }
+    const sessions: SessionInfo[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await this.client.session.list(
+        cursor
+          ? { cursor }
+          : { directory: this.directory, parentID: null, order: "desc", limit: 100 },
+        { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+      );
+      sessions.push(...page.data);
+      cursor = page.cursor.next ?? undefined;
+    } while (cursor && sessions.length < 1000);
+    this.store.sessions = new Map(sessions.map((session) => [session.id, session]));
+    return sessions;
   }
 
   async getSession(sessionID: string): Promise<SessionInfo> {
-    const response = await fetch(`${this.baseUrl}/session/${sessionID}${this.getQueryParams()}`, {
-      headers: this.getHeaders(),
-      signal: this.getSignal(),
-    });
-    if (!response.ok) throw new Error(`Failed to get session: ${response.statusText}`);
-    const data = await this.safeParseJson<SessionInfo>(response, "getSession");
-    if (!data) throw new Error("Invalid response from server (expected JSON)");
-    return data;
+    const session = await this.client.session.get(
+      { sessionID },
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+    );
+    this.store.sessions.set(session.id, session);
+    return session;
   }
 
   async createSession(): Promise<SessionInfo> {
-    const response = await fetch(`${this.baseUrl}/session${this.getQueryParams()}`, {
-      method: "POST",
-      headers: this.getHeaders(),
-      body: JSON.stringify({}),
-      signal: this.getSignal(),
-    });
-    if (!response.ok) throw new Error(`Failed to create session: ${response.statusText}`);
-    const data = await this.safeParseJson<SessionInfo>(response, "createSession");
-    if (!data) throw new Error("Invalid response from server (expected JSON)");
-    return data;
+    const session = await this.client.session.create(
+      { location: this.location() },
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+    );
+    this.store.sessions.set(session.id, session);
+    return session;
   }
 
   async deleteSession(sessionID: string): Promise<void> {
-    const response = await fetch(`${this.baseUrl}/session/${sessionID}${this.getQueryParams()}`, {
-      method: "DELETE",
-      headers: this.getHeaders(),
-      signal: this.getSignal(),
-    });
-    if (!response.ok) throw new Error(`Failed to delete session: ${response.statusText}`);
+    await this.client.session.remove({ sessionID });
+    this.store.sessions.delete(sessionID);
+    this.store.messages.delete(sessionID);
+    this.store.status.delete(sessionID);
   }
 
-  async getMessages(sessionID: string): Promise<Message[]> {
-    const response = await fetch(
-      `${this.baseUrl}/session/${sessionID}/message${this.getQueryParams()}`,
-      {
-        headers: this.getHeaders(),
-        signal: this.getSignal(),
-      },
+  async getMessages(sessionID: string, signal?: AbortSignal): Promise<Message[]> {
+    const items: SessionMessageInfo[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await this.client.message.list(
+        cursor ? { sessionID, cursor } : { sessionID, order: "asc", limit: 200 },
+        { signal: signal ?? AbortSignal.timeout(5000) },
+      );
+      items.push(...page.data);
+      cursor = page.cursor.next ?? undefined;
+    } while (cursor && items.length < 2000);
+    const messages = items.filter(isChatMessage);
+    let pendingUsers: Message[] = [];
+    try {
+      const inbox = await this.client.session.inbox.list(
+        { sessionID },
+        { signal: AbortSignal.timeout(3000) },
+      );
+      const deliveredIDs = new Set(messages.map((message) => message.id));
+      pendingUsers = inbox
+        .filter((item): item is SessionInboxUser => item.type === "user")
+        .filter((item) => !deliveredIDs.has(item.id))
+        .map(inboxUserToMessage);
+    } catch {
+      // The inbox is optional; delivered messages are still useful without it.
+    }
+    const combined = [...pendingUsers, ...messages].sort(
+      (left, right) => left.time.created - right.time.created,
     );
-    if (!response.ok) throw new Error(`Failed to get messages: ${response.statusText}`);
-    const data = await this.safeParseJson<unknown[]>(response, "getMessages");
-    const items = Array.isArray(data) ? data : [];
-
-    const messages: Message[] = [];
-    for (const item of items) {
-      const typedItem = item as { info?: Message; parts?: Part[] };
-      if (typedItem.info) {
-        messages.push(typedItem.info);
-        if (typedItem.parts && Array.isArray(typedItem.parts)) {
-          const key = `${sessionID}:${typedItem.info.id}`;
-          this.store.parts.set(key, typedItem.parts);
-        }
-      }
-    }
-
-    this.store.messages.set(sessionID, messages);
-    return messages;
+    this.store.messages.set(sessionID, combined);
+    return combined;
   }
 
-  async getParts(sessionID: string, messageID: string): Promise<Part[]> {
-    const response = await fetch(
-      `${this.baseUrl}/session/${sessionID}/message/${messageID}/part${this.getQueryParams()}`,
-      {
-        headers: this.getHeaders(),
-        signal: this.getSignal(),
-      },
+  async getForms(sessionID: string): Promise<CurrentForm[]> {
+    const forms = await this.client.session.form.list(
+      { sessionID },
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
     );
-    if (!response.ok) throw new Error(`Failed to get parts: ${response.statusText}`);
-    const data = await this.safeParseJson<Part[]>(response, "getParts");
-    const parts = Array.isArray(data) ? data : [];
-    this.store.parts.set(`${sessionID}:${messageID}`, parts);
-    return parts;
+    return Promise.all(
+      forms.map((form) =>
+        this.client.session.form.get(
+          { sessionID, formID: form.id },
+          { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+        ),
+      ),
+    );
   }
 
-  async chat(
-    sessionID: string,
-    content: string,
-    options?: {
-      agent?: string;
-      model?: { providerID: string; modelID: string };
-      files?: { url: string; mime: string; filename?: string }[];
-    },
-  ): Promise<void> {
-    const parts: { type: string; text?: string; url?: string; mime?: string; filename?: string }[] =
-      [];
+  async getPermissions(sessionID: string): Promise<Permission[]> {
+    return this.client.permission.list(
+      { sessionID },
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+    );
+  }
 
-    // Add file parts first (images)
-    if (options?.files && options.files.length > 0) {
-      for (const file of options.files) {
-        parts.push({
-          type: "file",
-          url: file.url,
-          mime: file.mime,
-          filename: file.filename,
-        });
+  async getSessionStatus(sessionID: string): Promise<SessionStatus> {
+    const stored = this.store.status.get(sessionID);
+    if (stored?.type === "retry") return stored;
+    const active = await this.client.session.active({ signal: AbortSignal.timeout(3000) });
+    return active[sessionID] ? { type: "busy" } : { type: "idle" };
+  }
+
+  async getAgents() {
+    const result = await this.client.agent.list(
+      { location: this.location() },
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+    );
+    return result.data
+      .filter((agent) => !agent.hidden && (agent.mode === "primary" || agent.mode === "all"))
+      .map((agent) => ({ id: agent.id, name: agent.name, description: agent.description }));
+  }
+
+  async getProviders() {
+    const location = this.location();
+    const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+    const [modelResult, providerResult] = await Promise.all([
+      this.client.model.list({ location, types: ["chat"] }, { signal }),
+      this.client.provider.list({ location }, { signal }),
+    ]);
+    const providers = new Map(
+      providerResult.data.map((provider) => [provider.id, provider] as const),
+    );
+    const grouped = new Map<
+      string,
+      {
+        id: string;
+        name: string;
+        models: { id: string; name: string; variant?: string; variants: { id: string }[] }[];
       }
-    }
-
-    // Add text part
-    if (content.trim()) {
-      parts.push({ type: "text", text: content });
-    }
-
-    const body: Record<string, unknown> = {
-      parts,
-      agent: options?.agent,
-    };
-
-    // OpenCode expects model as a nested object, not flat providerID/modelID
-    if (options?.model) {
-      body.model = {
-        providerID: options.model.providerID,
-        modelID: options.model.modelID,
+    >();
+    for (const model of modelResult.data) {
+      if (!model.enabled) continue;
+      const provider = providers.get(model.providerID);
+      if (provider?.activation === "disabled") continue;
+      const group = grouped.get(model.providerID) ?? {
+        id: model.providerID,
+        name: provider?.name ?? model.providerID,
+        models: [],
       };
+      group.models.push({
+        id: model.id,
+        name: model.name,
+        variant: model.experimental?.defaultVariant,
+        variants: model.variants.map((variant) => ({ id: variant.id })),
+      });
+      grouped.set(model.providerID, group);
     }
+    return Array.from(grouped.values());
+  }
 
-    const url = `${this.baseUrl}/session/${sessionID}/message${this.getQueryParams()}`;
-
-    const response = await fetch(url, {
-      method: "POST",
-      headers: this.getHeaders(),
-      body: JSON.stringify(body),
-      signal: this.getSignal(),
+  async chat(sessionID: string, content: string, options?: ChatOptions): Promise<void> {
+    if (options?.agent) {
+      await this.client.session.switchAgent({ sessionID, agent: options.agent });
+    }
+    if (options?.model) {
+      await this.client.session.switchModel({
+        sessionID,
+        model: {
+          providerID: options.model.providerID,
+          id: options.model.modelID,
+          variant: options.model.variant,
+        },
+      });
+    }
+    await this.client.session.prompt({
+      sessionID,
+      text: content,
+      files: options?.files?.map((file) => ({ uri: file.url, name: file.filename })),
     });
-
-    if (!response.ok) {
-      const errorText = await response.text().catch(() => "");
-      console.error("[OpenCode Client] chat error response:", errorText);
-      throw new Error(`Failed to send message: ${response.statusText} - ${errorText}`);
-    }
-
-    // Try to read response body for debugging
-    const _responseText = await response.text().catch(() => "");
   }
 
   async abort(sessionID: string): Promise<void> {
-    const response = await fetch(
-      `${this.baseUrl}/session/${sessionID}/abort${this.getQueryParams()}`,
-      {
-        method: "POST",
-        headers: this.getHeaders(),
-        signal: this.getSignal(),
-      },
+    await this.client.session.interrupt({ sessionID });
+  }
+
+  async answerForm(
+    sessionID: string,
+    formID: string,
+    answer: Record<string, string | number | boolean | string[]>,
+  ): Promise<void> {
+    await this.client.session.form.reply(
+      { sessionID, formID, answer },
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
     );
-    if (!response.ok) throw new Error(`Failed to abort: ${response.statusText}`);
   }
 
-  async answerQuestion(requestID: string, answers: string[][]): Promise<void> {
-    const response = await fetch(
-      `${this.baseUrl}/question/${requestID}/reply${this.getQueryParams()}`,
-      {
-        method: "POST",
-        headers: this.getHeaders(),
-        body: JSON.stringify({ answers }),
-        signal: this.getSignal(),
-      },
+  async cancelForm(sessionID: string, formID: string): Promise<void> {
+    await this.client.session.form.cancel(
+      { sessionID, formID },
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
     );
-    if (!response.ok) {
-      const errorText = await response.text().catch(() => "");
-      throw new Error(`Failed to answer question: ${response.statusText} - ${errorText}`);
-    }
   }
 
-  async getAgents(): Promise<{ id: string; name: string; description?: string }[]> {
-    try {
-      const url = `${this.baseUrl}/agent${this.getQueryParams()}`;
-      const response = await fetch(url, {
-        headers: this.getHeaders(),
-        signal: this.getSignal(),
-      });
-      if (!response.ok) {
-        console.error(`Failed to get agents: ${response.statusText}`);
-        return [];
-      }
-      const data = await this.safeParseJson<unknown>(response, "getAgents");
-
-      // Handle different response formats
-      // Some versions return array directly, others return { agents: [...] }
-      let agents: unknown[];
-      if (Array.isArray(data)) {
-        agents = data;
-      } else if (
-        data &&
-        typeof data === "object" &&
-        "agents" in data &&
-        Array.isArray((data as { agents: unknown[] }).agents)
-      ) {
-        agents = (data as { agents: unknown[] }).agents;
-      } else if (data && typeof data === "object") {
-        // If it's an object with id/name, it might be a single agent
-        const obj = data as Record<string, unknown>;
-        if (obj.id && obj.name) {
-          agents = [obj];
-        } else {
-          // Try to extract values if it's a map-like object
-          agents = Object.values(obj).filter(
-            (v) => v && typeof v === "object" && (v as Record<string, unknown>).id,
-          );
-        }
-      } else {
-        agents = [];
-      }
-      // OpenCode agents use 'name' as identifier, not 'id'
-      return agents
-        .map((a) => {
-          const obj = a as Record<string, unknown>;
-          const name = String(obj?.name || "");
-          return {
-            id: String(obj?.id || name), // Use name as id if no id field
-            name: name,
-            description: obj?.description as string | undefined,
-          };
-        })
-        .filter((a) => a.id && !(a as Record<string, unknown>).hidden);
-    } catch (error) {
-      if (isAbortError(error)) return [];
-      console.error("Failed to get agents:", error);
-      return [];
-    }
-  }
-
-  async getProviders(): Promise<
-    {
-      id: string;
-      name: string;
-      models: {
-        id: string;
-        name: string;
-        options?: { max?: boolean; reasoning?: boolean };
-      }[];
-    }[]
-  > {
-    try {
-      const url = `${this.baseUrl}/provider${this.getQueryParams()}`;
-      const response = await fetch(url, {
-        headers: this.getHeaders(),
-        signal: this.getSignal(),
-      });
-      if (!response.ok) {
-        console.error(`Failed to get providers: ${response.statusText}`);
-        return [];
-      }
-      const data = await this.safeParseJson<{
-        all?: unknown[];
-        connected?: string[];
-      }>(response, "getProviders");
-      if (!data) return [];
-      const allProviders = (Array.isArray(data?.all) ? data.all : []) as Record<string, unknown>[];
-      const connectedIds = new Set(Array.isArray(data?.connected) ? data.connected : []);
-
-      const connectedProviders = allProviders.filter((p) => connectedIds.has(String(p?.id || "")));
-      const result = connectedProviders.map((provider) => {
-        const modelsObj = provider?.models;
-        const modelsArray =
-          modelsObj && typeof modelsObj === "object" && !Array.isArray(modelsObj)
-            ? Object.values(
-                modelsObj as Record<
-                  string,
-                  {
-                    id: string;
-                    name: string;
-                    options?: { max?: boolean; reasoning?: boolean };
-                  }
-                >,
-              )
-            : [];
-        return {
-          id: String(provider?.id || ""),
-          name: String(provider?.name || ""),
-          models: modelsArray.map((m) => ({
-            id: String(m?.id || ""),
-            name: String(m?.name || ""),
-            options: m?.options,
-          })),
-        };
-      });
-      return result;
-    } catch (error) {
-      if (isAbortError(error)) return [];
-      console.error("Failed to get providers:", error);
-      return [];
-    }
+  async answerPermission(
+    sessionID: string,
+    requestID: string,
+    decision: "once" | "always" | "reject",
+  ): Promise<void> {
+    await this.client.permission.reply(
+      { sessionID, requestID, decision },
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+    );
   }
 }
 

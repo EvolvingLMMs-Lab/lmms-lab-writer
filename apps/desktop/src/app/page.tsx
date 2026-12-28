@@ -40,6 +40,8 @@ import {
   type MainFileDetectionResult,
   type SynctexResult,
 } from "@/lib/latex/types";
+import { createOpenCodeClient } from "@/lib/opencode/client";
+import type { OpenCodeConnection } from "@/lib/opencode/types";
 import { pathSync } from "@/lib/path";
 import { useRecentProjects } from "@/lib/recent-projects";
 import { useTauriDaemon } from "@/lib/tauri";
@@ -70,8 +72,9 @@ function throttle<T extends (...args: Parameters<T>) => void>(fn: T, limit: numb
 
 type OpenCodeStatus = {
   running: boolean;
-  port: number;
   installed: boolean;
+  version?: string | null;
+  connection?: OpenCodeConnection | null;
 };
 
 type OpenCodeDaemonStatus = "stopped" | "starting" | "running" | "unavailable";
@@ -202,51 +205,14 @@ const AI_COMMIT_TIMEOUT_MS = 90000;
 const OPENCODE_STORAGE_KEY_AGENT = "opencode-selected-agent";
 const OPENCODE_STORAGE_KEY_MODEL = "opencode-selected-model";
 
-type OpenCodeMessagePart = {
-  type?: string;
-  text?: string;
-};
-
-type OpenCodeMessageInfo = {
-  id?: string;
-  role?: string;
-  parentID?: string;
-  error?: {
-    data?: {
-      message?: string;
-    };
-  };
-};
-
-type OpenCodeMessageItem = {
-  info?: OpenCodeMessageInfo;
-  parts?: OpenCodeMessagePart[];
-};
-
 type PreferredOpenCodeConfig = {
   agent?: string;
   model?: {
     providerID: string;
     modelID: string;
+    variant?: string;
   };
 };
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function extractTextParts(parts: OpenCodeMessagePart[] | undefined): string[] {
-  if (!Array.isArray(parts)) return [];
-  return parts
-    .filter((part) => part.type === "text" && typeof part.text === "string")
-    .map((part) => part.text as string);
-}
-
-function parseOpenCodeMessageResponse(data: unknown): OpenCodeMessageItem | null {
-  if (!data || typeof data !== "object") return null;
-  const candidate = data as OpenCodeMessageItem;
-  return candidate;
-}
 
 function getPreferredOpenCodeConfig(): PreferredOpenCodeConfig {
   if (typeof window === "undefined") return {};
@@ -256,6 +222,7 @@ function getPreferredOpenCodeConfig(): PreferredOpenCodeConfig {
     | {
         providerID: string;
         modelID: string;
+        variant?: string;
       }
     | undefined;
 
@@ -270,11 +237,13 @@ function getPreferredOpenCodeConfig(): PreferredOpenCodeConfig {
       const savedModel = JSON.parse(savedModelRaw) as {
         providerId?: unknown;
         modelId?: unknown;
+        variant?: unknown;
       };
       if (typeof savedModel.providerId === "string" && typeof savedModel.modelId === "string") {
         model = {
           providerID: savedModel.providerId,
           modelID: savedModel.modelId,
+          variant: typeof savedModel.variant === "string" ? savedModel.variant : undefined,
         };
       }
     }
@@ -425,7 +394,7 @@ export default function EditorPage() {
   } | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [opencodeDaemonStatus, setOpencodeDaemonStatus] = useState<OpenCodeDaemonStatus>("stopped");
-  const [opencodePort, setOpencodePort] = useState(4096);
+  const [opencodeConnection, setOpencodeConnection] = useState<OpenCodeConnection | null>(null);
   const [showDisconnectedDialog, setShowDisconnectedDialog] = useState(false);
   const [showLatexSettings, setShowLatexSettings] = useState(false);
   const [showLoginCodeModal, setShowLoginCodeModal] = useState(false);
@@ -582,48 +551,74 @@ The AI assistant will read and update this file during compilation.
     setMainFileDetectionResult(null);
   }, []);
 
+  const applyOpenCodeStatus = useCallback((status: OpenCodeStatus) => {
+    setOpencodeConnection(status.connection ?? null);
+    if (!status.installed && !status.running) setOpencodeDaemonStatus("unavailable");
+    else if (status.running) setOpencodeDaemonStatus("running");
+    else setOpencodeDaemonStatus("stopped");
+  }, []);
+
   const checkOpencodeStatus = useCallback(async () => {
     try {
       const status = await invoke<OpenCodeStatus>("opencode_status");
-      if (!status.installed) {
-        setOpencodeDaemonStatus("unavailable");
-      } else if (status.running) {
-        setOpencodeDaemonStatus("running");
-        setOpencodePort(status.port);
-      } else {
-        setOpencodeDaemonStatus("stopped");
-      }
+      applyOpenCodeStatus(status);
       return status;
-    } catch {
+    } catch (error) {
       setOpencodeDaemonStatus("unavailable");
+      setOpencodeError(error instanceof Error ? error.message : String(error));
       return null;
     }
-  }, []);
+  }, [applyOpenCodeStatus]);
 
   const startOpencode = useCallback(
     async (directory: string) => {
-      if (opencodeDaemonStatus === "unavailable") return null;
+      setOpencodeDaemonStatus("starting");
+      setOpencodeError(null);
       try {
-        setOpencodeDaemonStatus("starting");
-        const status = await invoke<OpenCodeStatus>("opencode_start", {
-          directory,
-          port: 4096,
-        });
-        setOpencodeDaemonStatus("running");
-        setOpencodePort(status.port);
+        const status = await invoke<OpenCodeStatus>("opencode_start", { directory });
+        applyOpenCodeStatus(status);
         opencodeStartedForPathRef.current = directory;
         return status;
-      } catch (err) {
-        console.error("Failed to start OpenCode:", err);
-        setOpencodeDaemonStatus("unavailable");
-        toast(
-          "OpenCode is not installed or configured correctly. Please install it from https://opencode.ai/ or run: npm i -g opencode-ai@latest",
-          "error",
-        );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        setOpencodeDaemonStatus("stopped");
+        setOpencodeError(message);
+        toast(message, "error");
         return null;
       }
     },
-    [opencodeDaemonStatus, toast],
+    [applyOpenCodeStatus, toast],
+  );
+
+  const connectOpencode = useCallback(async () => {
+    setOpencodeDaemonStatus("starting");
+    setOpencodeError(null);
+    try {
+      const status = await invoke<OpenCodeStatus>("opencode_connect", {});
+      applyOpenCodeStatus(status);
+      return status;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setOpencodeDaemonStatus("stopped");
+      setOpencodeError(message);
+      throw error;
+    }
+  }, [applyOpenCodeStatus]);
+
+  const connectManualOpencode = useCallback(
+    async (url: string, password: string) => {
+      setOpencodeDaemonStatus("starting");
+      setOpencodeError(null);
+      try {
+        const status = await invoke<OpenCodeStatus>("opencode_connect", { url, password });
+        applyOpenCodeStatus(status);
+      } catch (error) {
+        setOpencodeDaemonStatus("stopped");
+        setOpencodeError(error instanceof Error ? error.message : String(error));
+        throw error;
+      }
+    },
+    [applyOpenCodeStatus],
   );
 
   const restartOpencode = useCallback(async () => {
@@ -631,51 +626,14 @@ The AI assistant will read and update this file during compilation.
       toast("Please open a project first.", "error");
       return;
     }
-
-    // If status is "unavailable", re-check if OpenCode is now installed
-    if (opencodeDaemonStatus === "unavailable") {
-      const status = await checkOpencodeStatus();
-      if (!status?.installed) {
-        toast(
-          "OpenCode is still not installed. Please install it first:\nnpm i -g opencode-ai@latest\nor\nbrew install sst/tap/opencode",
-          "error",
-        );
-        return;
-      }
-      // OpenCode is now installed, proceed to start it
-      if (!status.running) {
-        await startOpencode(daemon.projectPath);
-        toast("OpenCode started successfully!", "success");
-      }
-      return;
-    }
-
     try {
-      setOpencodeDaemonStatus("starting");
-      setOpencodeError(null);
-      const currentStatus = await invoke<OpenCodeStatus>("opencode_status");
-
-      if (!currentStatus.installed) {
-        setOpencodeDaemonStatus("unavailable");
-        setOpencodeError(
-          "OpenCode is not installed. Please install it first using npm or Homebrew.",
-        );
-        return;
-      }
-
-      const status = await invoke<OpenCodeStatus>("opencode_restart", {
-        directory: daemon.projectPath,
-      });
-      setOpencodeDaemonStatus("running");
-      setOpencodePort(status.port);
-      toast("OpenCode started successfully!", "success");
-    } catch (err) {
-      console.error("Failed to start OpenCode:", err);
+      if (opencodeConnection) await connectOpencode();
+      else await startOpencode(daemon.projectPath);
+    } catch (error) {
       setOpencodeDaemonStatus("stopped");
-      const errorMessage = err instanceof Error ? err.message : String(err);
-      setOpencodeError(errorMessage);
+      setOpencodeError(error instanceof Error ? error.message : String(error));
     }
-  }, [daemon.projectPath, opencodeDaemonStatus, toast, checkOpencodeStatus, startOpencode]);
+  }, [daemon.projectPath, opencodeConnection, connectOpencode, startOpencode, toast]);
 
   const handleMaxReconnectFailed = useCallback(() => {
     setShowDisconnectedDialog(true);
@@ -694,34 +652,11 @@ The AI assistant will read and update this file during compilation.
     setOpencodeError(null);
   }, []);
 
-  const handleKillPort = useCallback(
-    async (port: number) => {
-      await invoke("kill_port_process", { port });
-      setOpencodeError(null);
-      await restartOpencode();
-    },
-    [restartOpencode],
-  );
-
   const handleToggleRightPanel = useCallback(async () => {
     const willOpen = !showRightPanel;
     setShowRightPanel(willOpen);
-
-    if (willOpen && daemon.projectPath && opencodeDaemonStatus === "stopped") {
-      const status = await checkOpencodeStatus();
-      if (status?.installed && !status.running) {
-        await startOpencode(daemon.projectPath);
-      } else if (status?.running) {
-        opencodeStartedForPathRef.current = daemon.projectPath;
-      }
-    }
-  }, [
-    showRightPanel,
-    daemon.projectPath,
-    opencodeDaemonStatus,
-    checkOpencodeStatus,
-    startOpencode,
-  ]);
+    if (willOpen && daemon.projectPath) await checkOpencodeStatus();
+  }, [showRightPanel, daemon.projectPath, checkOpencodeStatus]);
 
   useEffect(() => {
     localStorage.setItem("sidebarWidth", String(sidebarWidth));
@@ -764,26 +699,6 @@ The AI assistant will read and update this file during compilation.
         clearTimeout(splitContentSaveTimeoutRef.current);
         splitContentSaveTimeoutRef.current = null;
       }
-    };
-  }, []);
-
-  // Listen for opencode logs from Tauri backend
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-
-    import("@tauri-apps/api/event").then(({ listen }) => {
-      listen<{ type: string; message: string }>("opencode-log", (event) => {
-        const { type, message } = event.payload;
-        if (type === "stderr") {
-          console.error("[OpenCode]", message);
-        }
-      }).then((fn) => {
-        unlisten = fn;
-      });
-    });
-
-    return () => {
-      unlisten?.();
     };
   }, []);
 
@@ -2095,142 +2010,73 @@ The AI assistant will read and update this file during compilation.
   );
 
   const runOpenCodePrompt = useCallback(
-    async (prompt: string): Promise<string> => {
-      if (!daemon.projectPath) {
-        throw new Error("Project path is missing");
-      }
-
-      const baseUrl = `http://localhost:${opencodePort}`;
-      const query = `?directory=${encodeURIComponent(daemon.projectPath)}`;
-      const headers = {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        "x-opencode-directory": encodeURIComponent(daemon.projectPath),
-      };
-
+    async (prompt: string, connection: OpenCodeConnection): Promise<string> => {
+      if (!daemon.projectPath) throw new Error("Project path is missing");
+      const client = createOpenCodeClient({
+        baseUrl: connection.baseUrl,
+        authorization: connection.authorization,
+        directory: daemon.projectPath,
+      });
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), AI_COMMIT_TIMEOUT_MS);
       let sessionId: string | null = null;
-
       try {
-        const createSessionResponse = await fetch(`${baseUrl}/session${query}`, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({}),
-          signal: controller.signal,
-        });
-
-        if (!createSessionResponse.ok) {
-          const errorText = await createSessionResponse.text().catch(() => "");
-          throw new Error(
-            `Failed to create OpenCode session: ${createSessionResponse.status} ${errorText}`,
-          );
-        }
-
-        const sessionData = (await createSessionResponse.json()) as {
-          id?: string;
-        };
-        if (!sessionData.id) {
-          throw new Error("OpenCode session response missing id");
-        }
-        sessionId = sessionData.id;
+        const session = await client.createSession();
+        sessionId = session.id;
         const preferred = getPreferredOpenCodeConfig();
-        const requestBody: {
-          parts: Array<{ type: "text"; text: string }>;
-          noReply: boolean;
-          agent?: string;
-          model?: { providerID: string; modelID: string };
-        } = {
-          parts: [{ type: "text", text: prompt }],
-          noReply: false,
-        };
-        if (preferred.agent) {
-          requestBody.agent = preferred.agent;
-        }
-        if (preferred.model) {
-          requestBody.model = preferred.model;
-        }
-
-        const messageResponse = await fetch(`${baseUrl}/session/${sessionId}/message${query}`, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(requestBody),
-          signal: controller.signal,
+        const [availableAgents, availableProviders] = await Promise.all([
+          client.getAgents(),
+          client.getProviders(),
+        ]);
+        const agent =
+          preferred.agent && availableAgents.some((item) => item.id === preferred.agent)
+            ? preferred.agent
+            : availableAgents[0]?.id;
+        const model =
+          preferred.model &&
+          availableProviders.some(
+            (provider) =>
+              provider.id === preferred.model?.providerID &&
+              provider.models.some(
+                (item) =>
+                  item.id === preferred.model?.modelID &&
+                  (!preferred.model?.variant || item.variant === preferred.model.variant),
+              ),
+          )
+            ? preferred.model
+            : undefined;
+        await client.chat(session.id, prompt, {
+          agent,
+          model: model
+            ? {
+                providerID: model.providerID,
+                modelID: model.modelID,
+                variant: model.variant,
+              }
+            : undefined,
         });
-
-        if (!messageResponse.ok) {
-          const errorText = await messageResponse.text().catch(() => "");
-          throw new Error(`OpenCode message failed: ${messageResponse.status} ${errorText}`);
-        }
-
-        const messageDataRaw = (await messageResponse.json()) as unknown;
-        const messageData = parseOpenCodeMessageResponse(messageDataRaw);
-        const initialText = extractTextParts(messageData?.parts).join("\n").trim();
-        if (initialText) {
-          return initialText;
-        }
-
-        const parentMessageId =
-          messageData?.info?.role === "user" ? messageData.info.id : undefined;
-        const startedAt = Date.now();
-        while (Date.now() - startedAt < AI_COMMIT_TIMEOUT_MS) {
-          const messagesResponse = await fetch(`${baseUrl}/session/${sessionId}/message${query}`, {
-            method: "GET",
-            headers,
-            signal: controller.signal,
-          });
-
-          if (!messagesResponse.ok) {
-            const errorText = await messagesResponse.text().catch(() => "");
-            throw new Error(
-              `Failed to poll OpenCode messages: ${messagesResponse.status} ${errorText}`,
-            );
+        const deadline = Date.now() + AI_COMMIT_TIMEOUT_MS;
+        while (Date.now() < deadline) {
+          if (controller.signal.aborted) throw new Error("OpenCode request timed out");
+          const messages = await client.getMessages(session.id, controller.signal);
+          const assistant = [...messages].reverse().find((message) => message.type === "assistant");
+          if (assistant?.type === "assistant") {
+            if (assistant.error) throw new Error(assistant.error.message);
+            const text = assistant.content
+              .flatMap((part) => (part.type === "text" ? [part.text] : []))
+              .join("\n")
+              .trim();
+            if (text) return text;
           }
-
-          const messagesData = (await messagesResponse.json()) as unknown;
-          const items = Array.isArray(messagesData)
-            ? (messagesData as OpenCodeMessageItem[])
-            : messagesData &&
-                typeof messagesData === "object" &&
-                Array.isArray((messagesData as { messages?: OpenCodeMessageItem[] }).messages)
-              ? (messagesData as { messages: OpenCodeMessageItem[] }).messages
-              : [];
-
-          for (let i = items.length - 1; i >= 0; i--) {
-            const item = items[i];
-            if (!item) continue;
-            const info = item?.info;
-            if (info?.role !== "assistant") continue;
-            if (parentMessageId && info.parentID && info.parentID !== parentMessageId) {
-              continue;
-            }
-
-            const text = extractTextParts(item.parts).join("\n").trim();
-            if (text) {
-              return text;
-            }
-
-            const errorMessage = info.error?.data?.message;
-            if (errorMessage) {
-              throw new Error(errorMessage);
-            }
-          }
-
-          await sleep(500);
+          await new Promise((resolve) => setTimeout(resolve, 500));
         }
-
         throw new Error("OpenCode returned an empty response");
       } finally {
         clearTimeout(timeoutId);
-        if (sessionId) {
-          void fetch(`${baseUrl}/session/${sessionId}${query}`, {
-            method: "DELETE",
-            headers,
-          }).catch(() => {});
-        }
+        if (sessionId) await client.deleteSession(sessionId).catch(() => {});
       }
     },
-    [daemon.projectPath, opencodePort],
+    [daemon.projectPath],
   );
 
   const handleGenerateCommitMessageAI = useCallback(async () => {
@@ -2249,18 +2095,20 @@ The AI assistant will read and update this file during compilation.
 
     try {
       const status = await checkOpencodeStatus();
-      if (!status?.installed) {
-        toast("OpenCode is not installed. Run: npm i -g opencode-ai@latest", "error");
+      if (!status) {
+        toast("OpenCode is not installed. Run: npm install -g @opencode/cli", "error");
         return;
       }
-
+      let connection = status.connection ?? opencodeConnection;
       if (!status.running) {
         const started = await startOpencode(daemon.projectPath);
-        if (!started) {
-          toast("Failed to start OpenCode daemon.", "error");
+        if (!started?.connection) {
+          toast("Failed to start OpenCode service.", "error");
           return;
         }
+        connection = started.connection;
       }
+      if (!connection) throw new Error("OpenCode is not connected");
 
       const diffChunks: string[] = await Promise.all(
         stagedChanges.map((change: { path: string }) => daemon.gitDiff(change.path, true)),
@@ -2277,7 +2125,7 @@ The AI assistant will read and update this file during compilation.
       }
 
       const prompt = buildAiCommitPrompt(mergedDiff, "staged");
-      const aiRaw = await runOpenCodePrompt(prompt);
+      const aiRaw = await runOpenCodePrompt(prompt, connection);
       const aiMessage = sanitizeAiCommitMessage(aiRaw);
 
       if (!aiMessage) {
@@ -2294,7 +2142,15 @@ The AI assistant will read and update this file during compilation.
     } finally {
       setIsGeneratingCommitMessageAI(false);
     }
-  }, [daemon, stagedChanges, checkOpencodeStatus, startOpencode, runOpenCodePrompt, toast]);
+  }, [
+    daemon,
+    stagedChanges,
+    checkOpencodeStatus,
+    startOpencode,
+    runOpenCodePrompt,
+    toast,
+    opencodeConnection,
+  ]);
 
   const handleCommit = useCallback(async () => {
     if (!commitMessage.trim()) return;
@@ -2908,11 +2764,17 @@ The AI assistant will read and update this file during compilation.
                 <OpenCodeErrorBoundary onReset={restartOpencode}>
                   <OpenCodePanel
                     className="h-full"
-                    baseUrl={`http://localhost:${opencodePort}`}
+                    connection={opencodeConnection}
                     directory={daemon.projectPath ?? undefined}
-                    autoConnect={opencodeDaemonStatus === "running" && !!daemon.projectPath}
+                    autoConnect={!!opencodeConnection && !!daemon.projectPath}
                     daemonStatus={opencodeDaemonStatus}
-                    onRestartOpenCode={restartOpencode}
+                    onStartOpenCode={async () => {
+                      if (daemon.projectPath) await startOpencode(daemon.projectPath);
+                    }}
+                    onConnectOpenCode={async () => {
+                      await connectOpencode();
+                    }}
+                    onConnectManual={connectManualOpencode}
                     onMaxReconnectFailed={handleMaxReconnectFailed}
                     onFileClick={handleFileSelect}
                     pendingMessage={pendingOpenCodeMessage}
@@ -2936,7 +2798,6 @@ The AI assistant will read and update this file during compilation.
         error={opencodeError ?? ""}
         onClose={handleCloseErrorDialog}
         onRetry={restartOpencode}
-        onKillPort={handleKillPort}
       />
 
       {createDialog && (

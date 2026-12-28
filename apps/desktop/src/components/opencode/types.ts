@@ -1,12 +1,16 @@
+import type { OpenCodeConnection } from "@/lib/opencode/types";
+
 export type OpenCodeDaemonStatus = "stopped" | "starting" | "running" | "unavailable";
 
 export type Props = {
   className?: string;
-  baseUrl?: string;
+  connection?: OpenCodeConnection | null;
   directory?: string;
   autoConnect?: boolean;
   daemonStatus?: OpenCodeDaemonStatus;
-  onRestartOpenCode?: () => void;
+  onStartOpenCode?: () => Promise<void>;
+  onConnectOpenCode?: () => Promise<void>;
+  onConnectManual?: (url: string, password: string) => Promise<void>;
   onMaxReconnectFailed?: () => void;
   onFileClick?: (path: string) => void;
   pendingMessage?: string | null;
@@ -18,18 +22,6 @@ export type TaskItem = {
   content: string;
   status: "pending" | "in_progress" | "completed" | "cancelled";
   priority?: "low" | "medium" | "high";
-};
-
-export type AskUserQuestionOption = {
-  label: string;
-  description?: string;
-};
-
-export type AskUserQuestion = {
-  question: string;
-  header: string;
-  options: AskUserQuestionOption[];
-  multiSelect?: boolean;
 };
 
 export type AttachedFile = { url: string; mime: string; filename: string };

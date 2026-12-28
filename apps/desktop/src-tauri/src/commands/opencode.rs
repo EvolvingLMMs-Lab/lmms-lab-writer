@@ -1,31 +1,47 @@
 use super::util::command;
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
-use std::process::Stdio;
+use std::path::PathBuf;
 use std::sync::Mutex;
-use tauri::{AppHandle, Emitter};
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Child as TokioChild;
-use tokio::time::{sleep, Duration};
+use std::time::{Duration, Instant};
+use tauri::State;
+use tokio::time::sleep;
 
-pub struct OpenCodeState {
-    pub process: Mutex<Option<TokioChild>>,
-    pub port: Mutex<u16>,
-}
-
-impl Default for OpenCodeState {
-    fn default() -> Self {
-        Self {
-            process: Mutex::new(None),
-            port: Mutex::new(4096),
-        }
-    }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenCodeConnection {
+    pub base_url: String,
+    pub authorization: String,
+    pub version: String,
+    pub source: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OpenCodeStatus {
     pub running: bool,
-    pub port: u16,
     pub installed: bool,
+    pub version: Option<String>,
+    pub connection: Option<OpenCodeConnection>,
+}
+
+#[derive(Default)]
+pub struct OpenCodeState {
+    connection: Mutex<Option<OpenCodeConnection>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ServiceRegistration {
+    url: String,
+    password: Option<String>,
+    version: Option<String>,
+    pid: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ServerInfo {
+    version: String,
+    pid: u64,
 }
 
 async fn find_opencode() -> Option<String> {
@@ -34,14 +50,11 @@ async fn find_opencode() -> Option<String> {
     } else {
         vec!["opencode"]
     };
-
-    // On Windows, use 'where' command; on Unix, use 'which'
     let which_cmd = if cfg!(target_os = "windows") {
         "where"
     } else {
         "which"
     };
-
     for candidate in &candidates {
         if let Ok(output) = command(which_cmd).arg(candidate).output().await {
             if output.status.success() {
@@ -58,13 +71,12 @@ async fn find_opencode() -> Option<String> {
         }
     }
 
-    // On Windows, also check common npm/node paths
     #[cfg(target_os = "windows")]
     {
         if let Ok(appdata) = std::env::var("APPDATA") {
-            let npm_path = format!("{}\\npm\\opencode.cmd", appdata);
-            if std::path::Path::new(&npm_path).exists() {
-                return Some(npm_path);
+            let path = PathBuf::from(appdata).join("npm").join("opencode.cmd");
+            if tokio::fs::metadata(&path).await.is_ok() {
+                return Some(path.to_string_lossy().into_owned());
             }
         }
     }
@@ -72,400 +84,335 @@ async fn find_opencode() -> Option<String> {
     #[cfg(not(target_os = "windows"))]
     {
         let home = std::env::var("HOME").unwrap_or_default();
-        let common_paths: Vec<String> = vec![
+        let paths = vec![
             "/opt/homebrew/bin/opencode".to_string(),
             "/usr/local/bin/opencode".to_string(),
             "/usr/bin/opencode".to_string(),
-            format!("{}/.local/bin/opencode", home),
-            format!("{}/.opencode/bin/opencode", home),
-            format!("{}/.bun/bin/opencode", home),
-            format!("{}/bin/opencode", home),
+            format!("{home}/.local/bin/opencode"),
+            format!("{home}/.opencode/bin/opencode"),
+            format!("{home}/.bun/bin/opencode"),
         ];
-
-        let result = tokio::task::spawn_blocking(move || {
-            common_paths
-                .into_iter()
-                .find(|path| std::path::Path::new(path).exists())
-        })
-        .await
-        .ok()
-        .flatten();
-
-        if result.is_some() {
-            return result;
+        for path in paths {
+            if tokio::fs::metadata(&path).await.is_ok() {
+                return Some(path);
+            }
         }
     }
-
     None
 }
 
-#[tauri::command]
-pub async fn opencode_status(
-    state: tauri::State<'_, OpenCodeState>,
-) -> Result<OpenCodeStatus, String> {
-    let process_running = state
-        .process
-        .lock()
-        .map_err(|e| e.to_string())?
-        .as_ref()
-        .map(|_| true)
-        .unwrap_or(false);
+async fn ensure_opencode_v2(opencode_path: &str) -> Result<(), String> {
+    let output = command(opencode_path)
+        .arg("--version")
+        .output()
+        .await
+        .map_err(|error| format!("Cannot check OpenCode version: {error}"))?;
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let supported = version
+        .split_whitespace()
+        .any(|part| part.trim_start_matches('v').starts_with("2."));
+    if !output.status.success() || !supported {
+        return Err(format!("OpenCode 2.x is required (found: {version})"));
+    }
+    Ok(())
+}
 
-    let mut port = *state.port.lock().map_err(|e| e.to_string())?;
-    let installed = find_opencode().await.is_some();
-
-    // If no process is tracked by this app, check if daemon is running externally
-    let running = if process_running {
-        true
-    } else if let Some(detected_port) = find_running_opencode_port(4096, 10).await {
-        // Found an externally running daemon, update the port
-        port = detected_port;
-        if let Ok(mut port_guard) = state.port.lock() {
-            *port_guard = detected_port;
+fn fallback_state_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            return Some(PathBuf::from(local).join("opencode"));
         }
-        true
-    } else {
-        false
-    };
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+            return Some(PathBuf::from(xdg).join("opencode"));
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return Some(PathBuf::from(home).join(".local/state/opencode"));
+        }
+    }
+    None
+}
 
+async fn state_dir(opencode_path: &str) -> Option<PathBuf> {
+    if let Ok(output) = command(opencode_path)
+        .args(["debug", "paths", "state"])
+        .output()
+        .await
+    {
+        if output.status.success() {
+            let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !value.is_empty() {
+                return Some(PathBuf::from(value));
+            }
+        }
+    }
+    fallback_state_dir()
+}
+
+async fn read_shared_registration(
+    opencode_path: &str,
+) -> Result<Option<ServiceRegistration>, String> {
+    let Some(directory) = state_dir(opencode_path).await else {
+        return Ok(None);
+    };
+    let path = directory.join("service.json");
+    let text = match tokio::fs::read_to_string(&path).await {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "Cannot read OpenCode service registration: {error}"
+            ))
+        }
+    };
+    let registration = serde_json::from_str(&text)
+        .map_err(|error| format!("Invalid OpenCode service registration: {error}"))?;
+    Ok(Some(registration))
+}
+
+fn basic_authorization(password: &str) -> String {
+    format!(
+        "Basic {}",
+        BASE64_STANDARD.encode(format!("opencode:{password}"))
+    )
+}
+
+async fn validate_connection(
+    mut connection: OpenCodeConnection,
+    expected_pid: Option<u64>,
+) -> Result<OpenCodeConnection, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client
+        .get(format!("{}/api/info", connection.base_url))
+        .header("Authorization", &connection.authorization)
+        .send()
+        .await
+        .map_err(|_| "OpenCode service is not reachable".to_string())?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "OpenCode service returned HTTP {}",
+            response.status()
+        ));
+    }
+    let info: ServerInfo = response
+        .json()
+        .await
+        .map_err(|_| "Invalid response from OpenCode /api/info".to_string())?;
+    if !info.version.starts_with("2.") {
+        return Err(format!(
+            "OpenCode {} is not supported; install OpenCode 2.x",
+            info.version
+        ));
+    }
+    if expected_pid.is_some_and(|pid| pid != info.pid) {
+        return Err("OpenCode service registration is stale".to_string());
+    }
+    connection.version = info.version;
+    Ok(connection)
+}
+
+async fn discover_shared() -> Result<Option<OpenCodeConnection>, String> {
+    let opencode_path = find_opencode().await.ok_or_else(|| {
+        "OpenCode not found. Install OpenCode 2.x with: npm install -g @opencode/cli".to_string()
+    })?;
+    let Some(registration) = read_shared_registration(&opencode_path).await? else {
+        return Ok(None);
+    };
+    let password = registration
+        .password
+        .ok_or_else(|| "OpenCode service registration has no password".to_string())?;
+    let connection = OpenCodeConnection {
+        base_url: registration.url.trim_end_matches('/').to_string(),
+        authorization: basic_authorization(&password),
+        version: registration.version.clone().unwrap_or_default(),
+        source: "shared".to_string(),
+    };
+    Ok(Some(
+        validate_connection(connection, registration.pid).await?,
+    ))
+}
+
+fn set_connection(
+    state: &OpenCodeState,
+    connection: Option<OpenCodeConnection>,
+) -> Result<(), String> {
+    *state.connection.lock().map_err(|error| error.to_string())? = connection;
+    Ok(())
+}
+
+async fn build_status(state: &OpenCodeState) -> Result<OpenCodeStatus, String> {
+    let installed = find_opencode().await.is_some();
+    let stored = state
+        .connection
+        .lock()
+        .map_err(|error| error.to_string())?
+        .clone();
+    let connection = if let Some(connection) = stored {
+        match validate_connection(connection, None).await {
+            Ok(connection) => Some(connection),
+            Err(_) => {
+                set_connection(state, None)?;
+                discover_shared().await.ok().flatten()
+            }
+        }
+    } else {
+        discover_shared().await.ok().flatten()
+    };
+    if let Some(connection) = &connection {
+        set_connection(state, Some(connection.clone()))?;
+    }
     Ok(OpenCodeStatus {
-        running,
-        port,
+        running: connection.is_some(),
         installed,
+        version: connection
+            .as_ref()
+            .map(|connection| connection.version.clone()),
+        connection,
     })
 }
 
-async fn check_port_in_use(port: u16) -> bool {
-    use std::net::TcpListener;
-    TcpListener::bind(("127.0.0.1", port)).is_err()
+#[tauri::command]
+pub async fn opencode_status(state: State<'_, OpenCodeState>) -> Result<OpenCodeStatus, String> {
+    build_status(&state).await
 }
 
-/// Check if OpenCode daemon is running on a specific port by making an HTTP request
-async fn check_opencode_running_on_port(port: u16) -> bool {
-    let url = format!("http://127.0.0.1:{}/agent", port);
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_millis(500))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return false,
+#[tauri::command]
+pub async fn opencode_connect(
+    state: State<'_, OpenCodeState>,
+    url: Option<String>,
+    password: Option<String>,
+) -> Result<OpenCodeStatus, String> {
+    let connection = match url.as_deref().filter(|value| !value.is_empty()) {
+        Some(url) => {
+            let parsed =
+                url::Url::parse(url).map_err(|_| "Invalid OpenCode server URL".to_string())?;
+            if parsed.scheme() != "http" && parsed.scheme() != "https" {
+                return Err("OpenCode server URL must use http or https".to_string());
+            }
+            OpenCodeConnection {
+                base_url: url.trim_end_matches('/').to_string(),
+                authorization: basic_authorization(password.as_deref().unwrap_or("")),
+                version: String::new(),
+                source: "manual".to_string(),
+            }
+        }
+        None => discover_shared().await?.ok_or_else(|| {
+            "No OpenCode service found. Start it or enter a server URL and password.".to_string()
+        })?,
     };
-
-    match client.get(&url).send().await {
-        Ok(resp) => resp.status().is_success(),
-        Err(_) => false,
-    }
-}
-
-/// Find a running OpenCode daemon on common ports
-async fn find_running_opencode_port(start_port: u16, max_attempts: u16) -> Option<u16> {
-    for offset in 0..max_attempts {
-        let port = start_port + offset;
-        if check_opencode_running_on_port(port).await {
-            return Some(port);
-        }
-    }
-    None
-}
-
-async fn find_available_port(start_port: u16, max_attempts: u16) -> Option<u16> {
-    for offset in 0..max_attempts {
-        let port = start_port + offset;
-        if !check_port_in_use(port).await {
-            return Some(port);
-        }
-    }
-    None
+    let connection = validate_connection(connection, None).await?;
+    set_connection(&state, Some(connection))?;
+    build_status(&state).await
 }
 
 #[tauri::command]
 pub async fn opencode_start(
-    app: AppHandle,
-    state: tauri::State<'_, OpenCodeState>,
+    state: State<'_, OpenCodeState>,
     directory: String,
-    port: Option<u16>,
 ) -> Result<OpenCodeStatus, String> {
-    {
-        let mut process_guard = state.process.lock().map_err(|e| e.to_string())?;
-        if let Some(existing) = process_guard.take() {
-            drop(existing);
+    let metadata = tokio::fs::metadata(&directory)
+        .await
+        .map_err(|error| format!("Project directory does not exist: {error}"))?;
+    if !metadata.is_dir() {
+        return Err("Project path is not a directory".to_string());
+    }
+
+    let stored = state
+        .connection
+        .lock()
+        .map_err(|error| error.to_string())?
+        .clone();
+    if let Some(connection) = stored {
+        if let Ok(connection) = validate_connection(connection, None).await {
+            set_connection(&state, Some(connection))?;
+            return build_status(&state).await;
         }
     }
 
-    let opencode_path = find_opencode().await.ok_or("OpenCode not found. Please install it from https://opencode.ai/ or run: npm i -g opencode-ai@latest")?;
-
-    let requested_port = port.unwrap_or(4096);
-
-    // Try to find an available port, starting from the requested port
-    let port = find_available_port(requested_port, 10).await.ok_or_else(|| {
-        format!(
-            "Could not find an available port in range {}-{}. Please close some applications or specify a different port.",
-            requested_port,
-            requested_port + 9
-        )
+    let opencode_path = find_opencode().await.ok_or_else(|| {
+        "OpenCode not found. Install OpenCode 2.x with: npm install -g @opencode/cli".to_string()
     })?;
-
-    let dir_path = std::path::Path::new(&directory);
-    if !dir_path.exists() {
-        return Err(format!("Directory does not exist: {}", directory));
+    if let Some(registration) = read_shared_registration(&opencode_path).await? {
+        if registration
+            .version
+            .as_deref()
+            .is_some_and(|version| !version.starts_with("2."))
+        {
+            return Err("An OpenCode 1.x service is registered. Upgrade it before starting Writer's connection.".to_string());
+        }
+        if let Ok(Some(connection)) = discover_shared().await {
+            set_connection(&state, Some(connection))?;
+            return build_status(&state).await;
+        }
     }
-    if !dir_path.is_dir() {
-        return Err(format!("Path is not a directory: {}", directory));
-    }
 
-    *state.port.lock().map_err(|e| e.to_string())? = port;
-
-    let mut child = command(&opencode_path)
-        .args(["serve", "--port", &port.to_string()])
+    ensure_opencode_v2(&opencode_path).await?;
+    let output = command(&opencode_path)
+        .args(["service", "start"])
         .current_dir(&directory)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("Failed to spawn OpenCode process: {}", e))?;
-
-    // Spawn tasks to stream stdout/stderr to frontend
-    if let Some(stdout) = child.stdout.take() {
-        let app_clone = app.clone();
-        tokio::spawn(async move {
-            let reader = BufReader::new(stdout);
-            let mut lines = reader.lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let _ = app_clone.emit(
-                    "opencode-log",
-                    serde_json::json!({
-                        "type": "stdout",
-                        "message": line
-                    }),
-                );
-            }
-        });
+        .output()
+        .await
+        .map_err(|error| format!("Failed to start OpenCode service: {error}"))?;
+    if !output.status.success() {
+        return Err(
+            "OpenCode service could not be started. Check `opencode service status`.".to_string(),
+        );
     }
 
-    if let Some(stderr) = child.stderr.take() {
-        let app_clone = app.clone();
-        tokio::spawn(async move {
-            let reader = BufReader::new(stderr);
-            let mut lines = reader.lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let _ = app_clone.emit(
-                    "opencode-log",
-                    serde_json::json!({
-                        "type": "stderr",
-                        "message": line
-                    }),
-                );
-            }
-        });
-    }
-
-    // Wait for the process to start listening on the port
-    let start_time = std::time::Instant::now();
-    let timeout = Duration::from_secs(10);
-    let mut started = false;
-
-    while start_time.elapsed() < timeout {
-        // Check if process is still running
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            let error_msg = format!(
-                "OpenCode exited immediately (exit code: {})\n\
-                Path: {}\n\
-                Directory: {}\n\n\
-                Check the opencode-log events for detailed output.",
-                status
-                    .code()
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "signal".to_string()),
-                opencode_path,
-                directory
-            );
-            return Err(error_msg);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if let Ok(Some(connection)) = discover_shared().await {
+            set_connection(&state, Some(connection))?;
+            return build_status(&state).await;
         }
-
-        // Check if port is in use (meaning it started listening)
-        if check_port_in_use(port).await {
-            started = true;
-            break;
-        }
-
-        sleep(Duration::from_millis(200)).await;
+        sleep(Duration::from_millis(250)).await;
     }
-
-    if !started {
-        // Kill the process if it timed out
-        let _ = child.kill().await;
-        return Err(format!(
-            "OpenCode failed to start within {} seconds (port {} not listening).\n\
-            Check the opencode-log events for detailed output.",
-            timeout.as_secs(),
-            port
-        ));
-    }
-
-    *state.process.lock().map_err(|e| e.to_string())? = Some(child);
-
-    app.emit("opencode-status", "running").ok();
-
-    Ok(OpenCodeStatus {
-        running: true,
-        port,
-        installed: true,
-    })
+    Err("OpenCode service did not become ready within 20 seconds".to_string())
 }
 
 #[tauri::command]
-pub async fn opencode_stop(
-    app: AppHandle,
-    state: tauri::State<'_, OpenCodeState>,
-) -> Result<(), String> {
-    let mut process = state.process.lock().map_err(|e| e.to_string())?;
-
-    if let Some(child) = process.take() {
-        drop(child);
-    }
-
-    app.emit("opencode-status", "stopped").ok();
-
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn opencode_restart(
-    app: AppHandle,
-    state: tauri::State<'_, OpenCodeState>,
-    directory: String,
-) -> Result<OpenCodeStatus, String> {
-    opencode_stop(app.clone(), state.clone()).await.ok();
-    sleep(Duration::from_millis(200)).await;
-    opencode_start(app, state, directory, None).await
-}
-
-#[tauri::command]
-pub async fn kill_port_process(port: u16) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        let output = command("cmd")
-            .args(["/C", &format!("for /f \"tokens=5\" %a in ('netstat -ano ^| findstr :{} ^| findstr LISTENING') do taskkill /F /PID %a", port)])
-            .output()
-            .await
-            .map_err(|e| format!("Failed to run netstat: {}", e))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if !stderr.trim().is_empty() {
-                return Err(format!("Failed to kill process: {}", stderr));
-            }
-        }
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        let mut pids: Vec<String> = Vec::new();
-
-        if let Ok(lsof_output) = command("lsof")
-            .args(["-t", "-i", &format!(":{}", port)])
-            .output()
-            .await
-        {
-            if lsof_output.status.success() {
-                let raw = String::from_utf8_lossy(&lsof_output.stdout);
-                pids = raw.trim().lines().map(|s| s.trim().to_string()).collect();
-            }
-        }
-
-        #[cfg(target_os = "linux")]
-        {
-            if pids.is_empty() {
-                if let Ok(fuser_output) = command("fuser")
-                    .args(["-k", &format!("{}/tcp", port)])
-                    .output()
-                    .await
-                {
-                    if fuser_output.status.success() {
-                        sleep(Duration::from_millis(500)).await;
-                        return Ok(());
-                    }
-                }
-            }
-        }
-
-        if pids.is_empty() {
-            return Err(format!("No process found on port {}", port));
-        }
-
-        for pid in pids {
-            if pid.is_empty() {
-                continue;
-            }
-            // Try graceful shutdown first
-            let _ = command("kill").args(["-15", &pid]).output().await;
-            // Fallback to force kill if needed
-            let _ = command("kill").args(["-9", &pid]).output().await;
-        }
-    }
-
-    sleep(Duration::from_millis(500)).await;
-    Ok(())
+pub async fn opencode_stop(state: State<'_, OpenCodeState>) -> Result<(), String> {
+    set_connection(&state, None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn test_find_opencode_returns_valid_path_when_installed() {
-        let result = find_opencode().await;
-
-        if let Some(path) = result {
-            assert!(
-                path.contains("opencode"),
-                "Found path should contain 'opencode': {}",
-                path
-            );
-            assert!(
-                std::path::Path::new(&path).exists(),
-                "Found path should exist: {}",
-                path
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_find_opencode_never_panics() {
-        let result = find_opencode().await;
-
-        if let Some(path) = &result {
-            assert!(!path.is_empty());
-        }
+    #[test]
+    fn basic_auth_uses_opencode_username() {
+        assert_eq!(basic_authorization("secret"), "Basic b3BlbmNvZGU6c2VjcmV0");
     }
 
     #[test]
-    fn test_opencode_state_default_has_no_process_and_port_4096() {
+    fn state_starts_disconnected() {
         let state = OpenCodeState::default();
-
-        let process = state.process.lock().unwrap();
-        assert!(process.is_none(), "Default state should have no process");
-
-        let port = state.port.lock().unwrap();
-        assert_eq!(*port, 4096, "Default port should be 4096");
+        assert!(state.connection.lock().unwrap().is_none());
     }
 
     #[test]
-    fn test_opencode_status_roundtrip_serialization() {
+    fn status_serializes_connection_without_password_field() {
         let status = OpenCodeStatus {
             running: true,
-            port: 4096,
             installed: true,
+            version: Some("2.6.7".to_string()),
+            connection: Some(OpenCodeConnection {
+                base_url: "http://127.0.0.1:49374".to_string(),
+                authorization: "Basic secret".to_string(),
+                version: "2.6.7".to_string(),
+                source: "shared".to_string(),
+            }),
         };
-
         let json = serde_json::to_string(&status).unwrap();
-        assert!(json.contains("\"running\":true"));
-        assert!(json.contains("\"port\":4096"));
-        assert!(json.contains("\"installed\":true"));
-
-        let deserialized: OpenCodeStatus = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.running, status.running);
-        assert_eq!(deserialized.port, status.port);
-        assert_eq!(deserialized.installed, status.installed);
+        assert!(!json.contains("password"));
+        assert!(json.contains("baseUrl"));
+        assert!(!json.contains("base_url"));
+        assert!(json.contains("2.6.7"));
     }
 }

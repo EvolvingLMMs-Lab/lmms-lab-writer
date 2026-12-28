@@ -2,29 +2,31 @@
 
 import { useAutoAnimate } from "@formkit/auto-animate/react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ToolPart } from "@/lib/opencode/types";
 import { useOpenCode } from "@/lib/opencode/use-opencode";
-import { ChevronIcon, PlusIcon } from "./icons";
+import { PlusIcon } from "./icons";
 import { InputArea } from "./input-area";
 import { MessageList } from "./message-list";
 import { OnboardingState } from "./onboarding";
+import { FormDisplay, PermissionDisplay } from "./question-wizard";
 import { EmptyState, SessionList } from "./session-list";
 import { CollapsibleTasksBar, parseTasks } from "./tasks-display";
 import type { Props } from "./types";
 
 export const OpenCodePanel = memo(function OpenCodePanel({
   className = "",
-  baseUrl,
+  connection,
   directory,
   autoConnect = false,
   daemonStatus,
-  onRestartOpenCode,
+  onStartOpenCode,
+  onConnectOpenCode,
+  onConnectManual,
   onMaxReconnectFailed,
   onFileClick,
   pendingMessage,
   onPendingMessageSent,
 }: Props) {
-  const opencode = useOpenCode({ baseUrl, directory, autoConnect });
+  const opencode = useOpenCode({ connection, directory, autoConnect });
   const [input, setInput] = useState("");
   const [attachedFiles, setAttachedFiles] = useState<
     { url: string; mime: string; filename: string }[]
@@ -34,102 +36,76 @@ export const OpenCodePanel = memo(function OpenCodePanel({
   const pendingMessageSentRef = useRef(false);
   const [panelParent] = useAutoAnimate({ duration: 200 });
 
-  // Extract latest tasks from message history
   const latestTasks = useMemo(() => {
-    // Scan messages in reverse to find the last updated task list
-    for (let i = opencode.messages.length - 1; i >= 0; i--) {
-      const msg = opencode.messages[i];
-      if (!msg) continue;
-      if (msg.role !== "assistant") continue;
-
-      const msgParts = opencode.getPartsForMessage(msg.id);
-      for (let j = msgParts.length - 1; j >= 0; j--) {
-        const p = msgParts[j];
-        if (!p) continue;
-        if (p.type === "tool") {
-          const tp = p as ToolPart;
-          const isTaskTool = [
-            "todowrite",
-            "todocreate",
-            "todolist",
-            "todoread",
-            "todoupdate",
-          ].includes(tp.tool.toLowerCase());
-          if (isTaskTool) {
-            const output = (tp.state as { output?: string }).output;
-            if (output) {
-              try {
-                const parsed = JSON.parse(output);
-                const tasks = parseTasks(parsed);
-                if (tasks) return tasks;
-              } catch {
-                /* ignore parse errors */
-              }
-            }
-            if (tp.state.input) {
-              const tasks = parseTasks(tp.state.input);
-              if (tasks) return tasks;
-            }
+    for (let i = opencode.messages.length - 1; i >= 0; i -= 1) {
+      const message = opencode.messages[i];
+      if (message?.type !== "assistant") continue;
+      for (let j = message.content.length - 1; j >= 0; j -= 1) {
+        const part = message.content[j];
+        if (part?.type !== "tool") continue;
+        if (
+          !["todowrite", "todocreate", "todolist", "todoread", "todoupdate"].includes(
+            part.name.toLowerCase(),
+          )
+        )
+          continue;
+        const input =
+          typeof part.state.input === "object" && part.state.input !== null ? part.state.input : {};
+        const tasks = parseTasks(input);
+        if (tasks) return tasks;
+        if (part.state.status === "completed") {
+          const output = part.state.content
+            .map((item) => (item.type === "text" ? item.text : ""))
+            .join("\n");
+          try {
+            const parsed = parseTasks(JSON.parse(output));
+            if (parsed) return parsed;
+          } catch {
+            // Ignore non-JSON tool output.
           }
         }
       }
     }
     return null;
-  }, [opencode]);
+  }, [opencode.messages]);
 
-  // Auto-scroll to bottom when messages/parts update
+  const messageCount = opencode.messages.length;
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, []);
+    if (messageCount > 0) messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messageCount]);
 
-  // Handle pending message from external source
   useEffect(() => {
-    const handlePendingMessage = async () => {
-      if (!pendingMessage || pendingMessageSentRef.current || !opencode.connected) {
+    const sendPending = async () => {
+      if (
+        !pendingMessage ||
+        pendingMessageSentRef.current ||
+        !opencode.connected ||
+        opencode.configLoading
+      )
         return;
-      }
-
-      // Wait for model to be selected
-      if (!opencode.selectedModel && opencode.providers.length === 0) {
-        return;
-      }
-
-      // If no session exists, create one first
       let sessionId = opencode.currentSessionId;
       if (!sessionId) {
-        const newSession = await opencode.createSession();
-        if (!newSession) {
+        const session = await opencode.createSession();
+        if (!session) {
           onPendingMessageSent?.();
           return;
         }
-        sessionId = newSession.id;
-        await new Promise((resolve) => setTimeout(resolve, 100));
+        sessionId = session.id;
       }
-
-      // Now send the message
-      if (sessionId) {
-        pendingMessageSentRef.current = true;
-        try {
-          await opencode.sendMessage(pendingMessage);
-          onPendingMessageSent?.();
-        } catch (error) {
-          console.error("[OpenCode] Error sending pending message:", error);
-        }
+      pendingMessageSentRef.current = true;
+      try {
+        await opencode.sendMessage(pendingMessage);
+        onPendingMessageSent?.();
+      } catch (error) {
+        console.error("[OpenCode] Error sending pending message:", error);
       }
     };
-
-    handlePendingMessage();
+    void sendPending();
   }, [pendingMessage, opencode, onPendingMessageSent]);
 
   useEffect(() => {
-    if (opencode.maxReconnectFailed && onMaxReconnectFailed) {
-      onMaxReconnectFailed();
-    }
+    if (opencode.maxReconnectFailed) onMaxReconnectFailed?.();
   }, [opencode.maxReconnectFailed, onMaxReconnectFailed]);
-
-  const handleConnect = useCallback(() => {
-    opencode.connect();
-  }, [opencode]);
 
   const handleNewSession = useCallback(async () => {
     const session = await opencode.createSession();
@@ -139,56 +115,46 @@ export const OpenCodePanel = memo(function OpenCodePanel({
     }
   }, [opencode]);
 
-  const _handleSelectSession = useCallback(
-    async (sessionId: string) => {
-      await opencode.selectSession(sessionId);
-      setShowSessionList(false);
-    },
-    [opencode],
-  );
-
   const handleSend = useCallback(async () => {
     const content = input.trim();
     if (!content && attachedFiles.length === 0) return;
-    const filesToSend = [...attachedFiles];
+    const files = [...attachedFiles];
     setInput("");
     setAttachedFiles([]);
-    await opencode.sendMessage(content, filesToSend.length > 0 ? filesToSend : undefined);
+    await opencode.sendMessage(content, files.length > 0 ? files : undefined);
   }, [input, attachedFiles, opencode]);
 
-  const handleAnswer = useCallback(
-    async (_questionID: string, answers: string[][]) => {
-      // Use the question ID from the SSE question.asked event (que_...), not the tool part ID (prt_...)
-      const actualQuestionID = opencode.currentQuestion?.id;
-      if (!actualQuestionID) {
-        console.warn("[OpenCode] No currentQuestion available, cannot answer");
-        return;
-      }
-      await opencode.answerQuestion(actualQuestionID, answers);
-    },
-    [opencode],
-  );
+  const isWorking = opencode.status.type === "busy" || opencode.status.type === "retry";
+  const errorBanner = opencode.error ? (
+    <div className="flex items-center justify-between gap-2 border-b border-border bg-red-50 px-3 py-2 text-xs text-red-600">
+      <span className="min-w-0 flex-1 break-words">{opencode.error}</span>
+      <button
+        type="button"
+        onClick={() => void opencode.reload()}
+        className="shrink-0 border border-red-300 px-2 py-1"
+      >
+        Retry
+      </button>
+    </div>
+  ) : null;
+  const configBanner =
+    opencode.configLoading && !opencode.error && opencode.providers.length === 0 ? (
+      <div className="border-b border-border bg-accent-hover px-3 py-2 text-xs text-muted">
+        Loading providers and models…
+      </div>
+    ) : null;
 
-  const handleAbort = useCallback(async () => {
-    await opencode.abort();
-  }, [opencode]);
-
-  const isWorking =
-    opencode.status.type === "running" ||
-    opencode.status.type === "busy" ||
-    opencode.status.type === "retry";
-
-  // Not connected - show onboarding
   if (!opencode.connected) {
     return (
       <div className={`flex flex-col bg-background min-h-0 ${className}`}>
         <OnboardingState
-          connecting={opencode.connecting}
+          connecting={opencode.connecting || daemonStatus === "starting"}
           error={opencode.error}
-          onConnect={handleConnect}
           daemonStatus={daemonStatus}
-          onRestartOpenCode={onRestartOpenCode}
           hasProject={!!directory}
+          onStart={onStartOpenCode}
+          onConnect={onConnectOpenCode}
+          onConnectManual={onConnectManual}
         />
       </div>
     );
@@ -199,133 +165,117 @@ export const OpenCodePanel = memo(function OpenCodePanel({
       <div className={`flex h-full flex-col ${className}`}>
         <div className="flex items-center justify-between px-3 py-2 border-b border-border">
           <h2 className="text-xs font-mono font-medium uppercase tracking-wider">Chats</h2>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={handleNewSession}
-              className="text-[10px] font-mono px-2 py-1 border border-border hover:border-accent transition-colors"
-            >
-              + New
-            </button>
-            {opencode.currentSessionId && (
-              <button
-                type="button"
-                onClick={() => setShowSessionList(false)}
-                className="text-[10px] font-mono text-muted hover:text-foreground transition-colors"
-              >
-                Back
-              </button>
-            )}
-          </div>
+          <button
+            type="button"
+            onClick={handleNewSession}
+            className="text-[10px] font-mono px-2 py-1 border border-border hover:border-accent"
+          >
+            + New
+          </button>
         </div>
+        {configBanner}
+        {errorBanner}
         <div className="flex-1 overflow-y-auto">
           <SessionList
             sessions={opencode.sessions}
             currentSessionId={opencode.currentSessionId}
             onSelect={(id) => {
-              opencode.selectSession(id);
+              void opencode.selectSession(id);
               setShowSessionList(false);
             }}
             onDelete={opencode.deleteSession}
-            onNewSession={async () => {
-              const s = await opencode.createSession();
-              if (s) setShowSessionList(false);
-            }}
+            onNewSession={handleNewSession}
           />
         </div>
       </div>
     );
   }
 
-  const currentSession = opencode.sessions.find((s) => s.id === opencode.currentSessionId);
+  const currentSession = opencode.sessions.find(
+    (session) => session.id === opencode.currentSessionId,
+  );
 
   return (
     <div ref={panelParent} className={`flex h-full flex-col bg-accent-hover/50 ${className}`}>
-      {/* Header */}
-      <div className="flex items-center justify-between border-b border-border bg-background px-3 py-2">
-        <div className="flex items-center gap-2 overflow-hidden">
-          <button
-            type="button"
-            onClick={() => setShowSessionList(true)}
-            className="flex-shrink-0 text-muted hover:text-foreground transition-colors"
-          >
-            <ChevronIcon className="size-4 rotate-90" />
-          </button>
-          <div className="flex flex-col min-w-0">
+      <div className="border-b border-border bg-background px-3 py-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <button
+              type="button"
+              onClick={() => setShowSessionList(true)}
+              className="text-[10px] text-muted hover:text-accent"
+            >
+              Chats
+            </button>
             <h2 className="text-xs font-medium truncate">{currentSession?.title || "New Chat"}</h2>
-            <div className="flex items-center gap-1.5 text-[10px] text-muted font-mono">
+            <div className="flex items-center gap-1.5 text-[10px] text-muted">
               <span
-                className={`inline-block size-1.5 rounded-full transition-colors ${isWorking ? "bg-accent animate-pulse" : "bg-border"}`}
+                className={`inline-block size-1.5 ${isWorking ? "bg-accent animate-pulse" : "bg-border"}`}
               />
-              <span className={isWorking ? "text-accent" : ""}>
-                {opencode.status.type === "running"
-                  ? "writing"
-                  : opencode.status.type === "busy"
-                    ? "busy"
-                    : "ready"}
-              </span>
-              {baseUrl && (
-                <a
-                  href={baseUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-muted/60 hover:text-accent hover:underline cursor-pointer transition-colors"
-                >
-                  · {baseUrl.replace(/^https?:\/\//, "")}
-                </a>
+              <span>{isWorking ? opencode.status.type : "ready"}</span>
+              {connection && (
+                <span className="truncate">· {connection.baseUrl.replace(/^https?:\/\//, "")}</span>
               )}
             </div>
           </div>
-        </div>
-        <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={handleNewSession}
-            className="flex-shrink-0 text-muted-foreground hover:text-muted transition-colors"
             title="New Chat"
+            className="text-muted-foreground hover:text-accent"
           >
             <PlusIcon className="size-5" />
           </button>
         </div>
       </div>
 
-      {/* Collapsible tasks bar */}
+      {configBanner}
+      {errorBanner}
       {latestTasks && <CollapsibleTasksBar tasks={latestTasks} />}
-
-      {/* Content Area */}
-      <div className="flex-1 min-h-0 overflow-hidden relative">
-        <div className="absolute inset-0 flex flex-col">
-          <div className="flex-1 overflow-y-auto px-4 py-4">
-            {opencode.messages.length === 0 ? (
-              <EmptyState />
-            ) : (
-              <MessageList
-                messages={opencode.messages}
-                getPartsForMessage={opencode.getPartsForMessage}
-                onFileClick={onFileClick}
-                onAnswer={handleAnswer}
+      <div className="flex-1 min-h-0 overflow-y-auto px-4 py-4 space-y-3">
+        {opencode.messages.length === 0 ? (
+          <EmptyState />
+        ) : (
+          <MessageList messages={opencode.messages} onFileClick={onFileClick} />
+        )}
+        <div ref={messagesEndRef} />
+      </div>
+      <div className="shrink-0 border-t border-border bg-background">
+        {(opencode.currentForms.length > 0 || opencode.permissions.length > 0) && (
+          <div className="max-h-[40vh] overflow-y-auto px-4 py-3 space-y-3">
+            {opencode.currentForms.map((form) => (
+              <FormDisplay
+                key={form.id}
+                form={form}
+                onReply={opencode.answerForm}
+                onCancel={opencode.cancelForm}
               />
-            )}
-            <div ref={messagesEndRef} />
+            ))}
+            {opencode.permissions.map((permission) => (
+              <PermissionDisplay
+                key={permission.id}
+                permission={permission}
+                onAnswer={opencode.answerPermission}
+              />
+            ))}
           </div>
-
-          <div className="border-t border-border bg-background p-3">
-            <InputArea
-              input={input}
-              setInput={setInput}
-              attachedFiles={attachedFiles}
-              setAttachedFiles={setAttachedFiles}
-              onSend={handleSend}
-              onAbort={handleAbort}
-              isWorking={isWorking}
-              agents={opencode.agents}
-              providers={opencode.providers}
-              selectedAgent={opencode.selectedAgent}
-              selectedModel={opencode.selectedModel}
-              onSelectAgent={opencode.setSelectedAgent}
-              onSelectModel={opencode.setSelectedModel}
-            />
-          </div>
+        )}
+        <div className="p-3">
+          <InputArea
+            input={input}
+            setInput={setInput}
+            attachedFiles={attachedFiles}
+            setAttachedFiles={setAttachedFiles}
+            onSend={handleSend}
+            onAbort={opencode.abort}
+            isWorking={isWorking}
+            agents={opencode.agents}
+            providers={opencode.providers}
+            selectedAgent={opencode.selectedAgent}
+            selectedModel={opencode.selectedModel}
+            onSelectAgent={opencode.setSelectedAgent}
+            onSelectModel={opencode.setSelectedModel}
+          />
         </div>
       </div>
     </div>

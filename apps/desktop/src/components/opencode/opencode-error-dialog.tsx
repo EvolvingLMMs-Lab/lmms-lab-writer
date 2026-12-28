@@ -186,10 +186,10 @@ export function OpenCodeErrorDialog({ open, error, onClose, onRetry, onKillPort 
               <p className="text-xs text-muted mb-2">Install OpenCode:</p>
               <div className="space-y-2">
                 <code className="block text-xs font-mono bg-background p-2 border border-border">
-                  npm i -g opencode-ai@latest
+                  npm install -g @opencode/cli
                 </code>
                 <code className="block text-xs font-mono bg-background p-2 border border-border">
-                  brew install sst/tap/opencode
+                  brew install anomalyco/tap/opencode-v2
                 </code>
               </div>
             </div>

@@ -3,53 +3,39 @@
 import { useAutoAnimate } from "@formkit/auto-animate/react";
 import Image from "next/image";
 import { useEffect, useMemo, useState } from "react";
-import type {
-  AssistantMessage,
-  FilePart,
-  Message,
-  Part,
-  ReasoningPart,
-  TextPart,
-  ToolPart,
-} from "@/lib/opencode/types";
+import type { AssistantMessage, Message, ReasoningPart, UserMessage } from "@/lib/opencode/types";
 import { ChevronRightIcon } from "./icons";
 import { MarkdownText } from "./markdown-text";
-import { AskUserQuestionDisplay } from "./question-wizard";
 import { ToolDisplay } from "./tool-display";
+
+type UserFile = NonNullable<UserMessage["files"]>[number];
+
+function fileUrl(file: UserFile): string {
+  if (file.source.type === "uri") return file.source.uri;
+  return `data:${file.mime};base64,${file.data}`;
+}
 
 export function MessageList({
   messages,
-  getPartsForMessage,
   onFileClick,
-  onAnswer,
 }: {
   messages: Message[];
-  getPartsForMessage: (messageId: string) => Part[];
   onFileClick?: (path: string) => void;
-  onAnswer?: (questionID: string, answers: string[][]) => void;
 }) {
   const turns = useMemo(() => {
-    const result: { user: Message; assistantMessages: Message[]; assistantParts: Part[] }[] = [];
-    let currentTurn: {
-      user: Message;
-      assistantMessages: Message[];
-      assistantParts: Part[];
-    } | null = null;
-
-    for (const msg of messages) {
-      if (msg.role === "user") {
-        if (currentTurn) result.push(currentTurn);
-        currentTurn = { user: msg, assistantMessages: [], assistantParts: [] };
-      } else if (msg.role === "assistant" && currentTurn) {
-        currentTurn.assistantMessages.push(msg);
-        const parts = getPartsForMessage(msg.id);
-        currentTurn.assistantParts.push(...parts);
+    const result: { user: UserMessage; assistants: AssistantMessage[] }[] = [];
+    let current: { user: UserMessage; assistants: AssistantMessage[] } | null = null;
+    for (const message of messages) {
+      if (message.type === "user") {
+        if (current) result.push(current);
+        current = { user: message, assistants: [] };
+      } else if (message.type === "assistant" && current) {
+        current.assistants.push(message);
       }
     }
-    if (currentTurn) result.push(currentTurn);
+    if (current) result.push(current);
     return result;
-  }, [messages, getPartsForMessage]);
-
+  }, [messages]);
   const [turnsParent] = useAutoAnimate({ duration: 200 });
 
   if (messages.length === 0) {
@@ -62,213 +48,111 @@ export function MessageList({
 
   return (
     <div ref={turnsParent} className="space-y-6">
-      {turns.map((turn, index) => {
-        const userParts = getPartsForMessage(turn.user.id);
-        const userText = userParts.find((p): p is TextPart => p.type === "text")?.text || "";
-        const userImages = userParts.filter(
-          (p): p is FilePart =>
-            p.type === "file" &&
-            "mime" in p &&
-            typeof p.mime === "string" &&
-            p.mime.startsWith("image/"),
-        );
-        const isLastTurn = index === turns.length - 1;
-
-        const lastAssistant = turn.assistantMessages[turn.assistantMessages.length - 1];
-        const endTime =
-          lastAssistant?.role === "assistant"
-            ? (lastAssistant as AssistantMessage).time?.completed
-            : undefined;
-
-        return (
-          <MessageTurn
-            key={turn.user.id}
-            userText={userText}
-            userImages={userImages}
-            assistantParts={turn.assistantParts}
-            onFileClick={onFileClick}
-            startTime={turn.user.time?.created}
-            endTime={endTime}
-            onAnswer={isLastTurn ? onAnswer : undefined}
-          />
-        );
-      })}
+      {turns.map((turn) => (
+        <MessageTurn
+          key={turn.user.id}
+          user={turn.user}
+          assistants={turn.assistants}
+          onFileClick={onFileClick}
+        />
+      ))}
     </div>
   );
 }
 
 function MessageTurn({
-  userText,
-  userImages,
-  assistantParts,
+  user,
+  assistants,
   onFileClick,
-  startTime,
-  endTime,
-  onAnswer,
 }: {
-  userText: string;
-  userImages?: FilePart[];
-  assistantParts: Part[];
+  user: UserMessage;
+  assistants: AssistantMessage[];
   onFileClick?: (path: string) => void;
-  startTime?: number;
-  endTime?: number;
-  onAnswer?: (questionID: string, answers: string[][]) => void;
 }) {
-  const [stepsParent] = useAutoAnimate({ duration: 150 });
   const [now, setNow] = useState(() => Date.now());
+  const lastAssistant = assistants[assistants.length - 1];
+  const endTime = lastAssistant?.time.completed;
+  const startTime = user.time.created;
 
-  // Deduplicate parts
-  const dedupedParts = useMemo(() => {
-    const seen = new Set<string>();
-    return assistantParts.filter((p) => {
-      if (seen.has(p.id)) return false;
-      seen.add(p.id);
-      return true;
-    });
-  }, [assistantParts]);
-
-  // Build chronological list: all parts inline (including questions)
-  const steps = useMemo(() => {
-    const chronologicalSteps: (Part | { type: "reasoning-group"; parts: ReasoningPart[] })[] = [];
-    let currentReasoningGroup: ReasoningPart[] = [];
-
-    dedupedParts.forEach((part) => {
-      if (part.type === "reasoning") {
-        currentReasoningGroup.push(part as ReasoningPart);
-      } else {
-        if (currentReasoningGroup.length > 0) {
-          chronologicalSteps.push({ type: "reasoning-group", parts: [...currentReasoningGroup] });
-          currentReasoningGroup = [];
-        }
-        chronologicalSteps.push(part);
-      }
-    });
-
-    if (currentReasoningGroup.length > 0) {
-      chronologicalSteps.push({ type: "reasoning-group", parts: [...currentReasoningGroup] });
-    }
-
-    return chronologicalSteps;
-  }, [dedupedParts]);
-
-  // Update timer for in-progress messages
   useEffect(() => {
-    if (endTime || !startTime) return;
+    if (endTime) return;
     const interval = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(interval);
-  }, [endTime, startTime]);
+  }, [endTime]);
 
-  const elapsedTime = useMemo(() => {
-    if (!startTime) return null;
-    const end = endTime || now;
-    const elapsed = Math.round((end - startTime) / 1000);
-    return `${elapsed}s`;
-  }, [startTime, endTime, now]);
+  const elapsed = endTime || now;
+  const images = user.files?.filter((file) => file.mime.startsWith("image/")) ?? [];
 
   return (
     <div className="space-y-3">
-      {/* User message */}
       <div className="border-l-4 border-accent bg-background px-4 py-3">
-        {userImages && userImages.length > 0 && (
+        {images.length > 0 && (
           <div className="flex flex-wrap gap-2 mb-2">
-            {userImages.map((img) => (
+            {images.map((file) => (
               <a
-                key={img.id}
-                href={img.url}
+                key={fileUrl(file)}
+                href={fileUrl(file)}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="block"
               >
                 <Image
                   unoptimized
-                  src={img.url}
-                  alt="Attached"
+                  src={fileUrl(file)}
+                  alt={file.name ?? "Attached"}
                   width={200}
                   height={128}
-                  className="max-h-32 max-w-[200px] object-contain rounded border border-border hover:border-border-dark transition-colors cursor-zoom-in"
+                  className="max-h-32 max-w-[200px] object-contain border border-border"
                 />
               </a>
             ))}
           </div>
         )}
-        {userText && (
-          <p className="text-[13px] font-mono leading-relaxed whitespace-pre-wrap break-words text-foreground">
-            {userText}
+        {user.text && (
+          <p className="text-[13px] font-mono leading-relaxed whitespace-pre-wrap break-words">
+            {user.text}
           </p>
         )}
       </div>
-
-      {/* Elapsed time badge */}
-      {elapsedTime && (
-        <div className="text-[10px] text-muted-foreground font-mono">{elapsedTime}</div>
-      )}
-
-      {/* All steps rendered chronologically */}
-      {steps.length > 0 && (
-        <div ref={stepsParent} className="space-y-1.5 pl-2 border-l border-surface-secondary ml-1">
-          {steps.map((step) => {
-            // Reasoning Group
-            if ("type" in step && step.type === "reasoning-group") {
-              const parts = (step as { parts: ReasoningPart[] }).parts;
+      <div className="text-[10px] text-muted-foreground">
+        {Math.max(0, Math.round((elapsed - startTime) / 1000))}s
+      </div>
+      <div className="space-y-1 pl-2 border-l border-surface-secondary ml-1">
+        {assistants.flatMap((message) =>
+          message.content.map((part, index) => {
+            const key = `${message.id}-${index}`;
+            if (part.type === "text") {
               return (
-                <ReasoningDisplay
-                  key={`reasoning-${parts.map((part) => part.id).join("-")}`}
-                  parts={parts}
-                />
-              );
-            }
-
-            const p = step as Part;
-
-            // AskUserQuestion — render inline at its chronological position
-            if (p.type === "tool") {
-              const toolPart = p as ToolPart;
-              const toolName = toolPart.tool.toLowerCase();
-              if (toolName === "question" || toolName === "askuserquestion") {
-                return <AskUserQuestionDisplay key={p.id} part={toolPart} onAnswer={onAnswer} />;
-              }
-              return <ToolDisplay key={p.id} part={toolPart} onFileClick={onFileClick} />;
-            }
-
-            // Text Part — rendered as markdown
-            if (p.type === "text") {
-              return (
-                <div key={p.id} className="text-[13px] leading-relaxed text-foreground-secondary">
-                  <MarkdownText text={(p as TextPart).text} onFileClick={onFileClick} />
+                <div key={key} className="text-[13px] leading-relaxed text-foreground-secondary">
+                  <MarkdownText text={part.text} onFileClick={onFileClick} />
                 </div>
               );
             }
-
-            return null;
-          })}
-        </div>
-      )}
+            if (part.type === "reasoning") {
+              return <ReasoningDisplay key={key} part={part} />;
+            }
+            return <ToolDisplay key={key} part={part} onFileClick={onFileClick} />;
+          }),
+        )}
+      </div>
     </div>
   );
 }
 
-function ReasoningDisplay({ parts }: { parts: ReasoningPart[] }) {
+function ReasoningDisplay({ part }: { part: ReasoningPart }) {
   const [expanded, setExpanded] = useState(false);
-  const combinedText = parts.map((p) => p.text).join("\n\n");
-  const preview = combinedText.slice(0, 100);
-  const needsExpand = combinedText.length > 100;
-
   return (
     <div className="text-xs border border-border bg-accent-hover p-2">
       <button
         type="button"
         onClick={() => setExpanded(!expanded)}
-        className="flex items-center gap-1.5 text-muted hover:text-foreground-secondary w-full text-left"
+        className="flex items-center gap-1.5 text-xs border-0 bg-transparent text-muted w-full text-left"
       >
-        <ChevronRightIcon
-          className={`size-3 transition-transform ${expanded ? "rotate-90" : ""}`}
-        />
-        <span className="font-medium">Thinking</span>
-        {!expanded && needsExpand && (
-          <span className="text-muted-foreground truncate flex-1">{preview}...</span>
-        )}
+        <ChevronRightIcon className={`size-3 ${expanded ? "rotate-90" : ""}`} />
+        <span>Thinking</span>
+        {!expanded && <span className="truncate">{part.text.slice(0, 100)}</span>}
       </button>
-      {expanded && <div className="mt-2 text-muted whitespace-pre-wrap">{combinedText}</div>}
+      {expanded && <div className="mt-2 text-muted whitespace-pre-wrap">{part.text}</div>}
     </div>
   );
 }

@@ -290,17 +290,16 @@ Events: `pty-output` (data stream), `pty-exit` (process exit with code).
 
 Default shells: Bash/Zsh (macOS/Linux), PowerShell (Windows). User-configurable custom shell path.
 
-#### `opencode.rs` — OpenCode AI Integration (5 commands)
+#### `opencode.rs` — OpenCode 2.x Integration (4 commands)
 
 | Command | Purpose |
 |---------|---------|
-| `opencode_status` | Check if daemon is running and installed |
-| `opencode_start` | Start daemon in project directory (default port 4096) |
-| `opencode_stop` | Stop daemon gracefully |
-| `opencode_restart` | Restart daemon |
-| `kill_port_process` | Force kill process on port (for conflicts) |
+| `opencode_status` | Discover and validate the current OpenCode 2.x connection |
+| `opencode_start` | Start the shared OpenCode service after explicit user action |
+| `opencode_connect` | Connect to the registered service or a manually supplied URL/password |
+| `opencode_stop` | Disconnect the frontend without stopping another client's service |
 
-The OpenCode daemon runs as a separate process (`opencode serve`) with stdio piped for log streaming.
+Writer discovers the shared service through `opencode debug paths state` and `service.json`, then validates `/api/info` with HTTP Basic authentication. Credentials are kept in memory and are never logged. The frontend uses `@opencode/client` and the OpenCode 2.x `/api` contract.
 
 #### `auth.rs` — Authentication (3 commands)
 
